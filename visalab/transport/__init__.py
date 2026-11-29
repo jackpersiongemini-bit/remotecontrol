@@ -360,6 +360,13 @@ class PyVisaTransport(Transport):
         try:
             self.timeout_ms = wait_ms
             for _ in range(max_reads):
+                if self.supports_serial_poll:
+                    try:
+                        # На USBTMC/GPIB чтение при MAV=0 (пустом буфере) порождает -420 "Query UNTERMINATED"
+                        if not (self.read_stb() & 0x10):
+                            break
+                    except TransportError:
+                        pass
                 try:
                     self._call_res("read_raw")          # байты как есть, без декодирования
                 except TransportTimeout:

@@ -51,11 +51,22 @@ class SimBench:
             generators = list(self.generators)
         for g in generators:
             if isinstance(g, KeysightPNASim):
+                if not g.c.get("outp"):
+                    continue
                 for st in [g.c, *g.other.values()]:
-                    if st.get("type") == "CW" and st.get("outp"):
+                    if st.get("type") == "CW" and st.get("mode") != "HOLD":
                         f = float(st["cw"])
-                        p = float(st["pow2"]) if st.get("pow_mode1") == "OFF" and st.get("pow_mode2") != "OFF" else float(st["pow"])
-                        out.append((f, p - self.loss(f)))
+                        modes = st.get("pow_modes") or {}
+                        levels = st.get("pow_levels") or {}
+                        on_ports = [p for p, m in sorted(modes.items()) if m == "ON"]
+                        if on_ports:
+                            for p in on_ports:
+                                lvl = float(levels.get(p, st["pow"]))
+                                out.append((f, lvl - self.loss(f)))
+                        elif any(m != "OFF" for m in modes.values()) or not modes:
+                            p_act = next((p for p, m in sorted(modes.items()) if m != "OFF"), 1)
+                            lvl = float(levels.get(p_act, st["pow"]))
+                            out.append((f, lvl - self.loss(f)))
                 continue
             s = getattr(g, "s", {})
             if s.get("rf.output"):

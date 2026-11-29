@@ -256,7 +256,9 @@ class KeysightPNASim(SimInstrument):
 
     def register(self) -> None:
         self.on("SYSTem:ERRor[:NEXT]", get=self._err)
+        self.on("SYSTem:CAPability:HARDware:PORTs:COUNt", get=lambda a, g: str(self.ports))
         self.on("SYSTem:CAPabilities:HARDware:PORT:COUNt", get=lambda a, g: str(self.ports))
+        self.on("SOURce#:CATalog", get=lambda a, g: '"' + ",".join(f"Port {p}" for p in range(1, self.ports + 1)) + '"')
         self.on("SYSTem:CHANnels:CATalog", get=lambda a, g: '"' + ",".join(
             str(c) for c in sorted({1} | {m["ch"] for m in self.meas.values()} | set(self.other))) + '"')
         self.on("FORMat[:DATA]", self._form_set, self._form_get)
@@ -276,14 +278,14 @@ class KeysightPNASim(SimInstrument):
         self.on("SENSe#:X[:VALues]", get=lambda a, g: self._encode_numbers(self.x_axis(self._ch(g))))
         self.on("MMEMory:STORe[:FILE]", self._st_store)
         self.on("MMEMory:LOAD[:FILE]", self._st_load)
-        self.on("MMEMory:CATalog", get=lambda a, g: '"' + ",".join(sorted(self.files) + self.subdirs()) + '"')
+        self.on("MMEMory:CATalog", get=self._mmem_cat)
         self.on("MMEMory:DELete", self._file_del)
         self.on("MMEMory:CDIRectory", self._cdir, lambda a, g: f'"{self.cdir}"')
         self.on("SENSe#:FREQuency:STARt", self._f("start"), self._gs("start"))
         self.on("SENSe#:FREQuency:STOP", self._f("stop"), self._gs("stop"))
         self.on("SENSe#:FREQuency:CENTer", self._f("center"), self._gs("center"))
         self.on("SENSe#:FREQuency:SPAN", self._f("span"), self._gs("span"))
-        self.on("SENSe#:SWEep:POINts", self._n("poin", 1, 32001, integer=True),
+        self.on("SENSe#:SWEep:POINts", self._n("poin", 1, 100001, integer=True, recheck_corr=True),
                 lambda a, g: str(self.stim(self._ch(g))["poin"]))
         self.on("SENSe#:SWEep:TYPE", self._type_set, lambda a, g: self.stim(self._ch(g))["type"])
         self.on("SENSe#:FREQuency:CW", self._cw_set, self._gs("cw"))
@@ -296,14 +298,15 @@ class KeysightPNASim(SimInstrument):
         self.on("SENSe#:BWIDth[:RESolution]", self._bwid_set, self._gs("bwid"))
         self.on("SENSe#:AVERage:COUNt", self._n("coun", 1, 65536, integer=True),
                 lambda a, g: str(self.stim(self._ch(g))["coun"]))
+        self.on("SENSe#:AVERage:CLEar", lambda a, g: None)
         self.on("SENSe#:AVERage[:STATe]", self._b("aver"), self._gb("aver"))
         self.on("SENSe#:CORRection[:STATe]", self._corr_set, self._gb("corr"))
-        self.on("SENSe#:CORRection:INTerpolate[:STATe]", self._b("interp"), self._gb("interp"))
+        self.on("SENSe#:CORRection:INTerpolate[:STATe]", self._b("interp", recheck_corr=True), self._gb("interp"))
         self.on("SENSe#:CORRection:CSET:ACTivate", self._cset_act,
                 lambda a, g: f'"{self.stim(self._ch(g))["cset"] or "No Calset Selected"}"')
         self.on("SENSe#:CORRection:CSET:DEACtivate", self._cset_deact)
-        self.on("CSET:CATalog", get=lambda a, g: '"' + ",".join(sorted(self.csets)) + '"')
-        self.on("SENSe#:CORRection:CSET:CATalog", get=lambda a, g: '"' + ",".join(sorted(self.csets)) + '"')
+        self.on("CSET:CATalog", get=self._cset_cat)
+        self.on("SENSe#:CORRection:CSET:CATalog", get=self._cset_cat)
         self.on("CSET:DELete", self._cset_del)
         self.on("MMEMory:STORe:TRACe:FORMat:SNP", lambda a, g: setattr(self, "snp_form", a.strip().upper()),
                 lambda a, g: self.snp_form)
@@ -321,7 +324,9 @@ class KeysightPNASim(SimInstrument):
         self.on(g + "STEPs", get=lambda a, g_: str(len(self.guid["steps"])))
         self.on(g + "DESCription", get=self._guid_desc)
         self.on(g + "ACQuire", self._guid_acq)
-        self.on(g + "SAVE:CSET", self._guid_save)
+        self.on(g + "SAVE:CSET", self._guid_save_cset)
+        self.on(g + "SAVE[:IMMediate]", self._guid_save_imm)
+        self.on(g + "ABORt", self._guid_abort)
         self.on("SOURce#:POWer:COUPle", self._pow_coup_set, self._gb("pow_coup"))
         self.on("SOURce#:POWer:STARt", self._n("pow_start", -90, 20), self._gs("pow_start"))
         self.on("SOURce#:POWer:STOP", self._n("pow_stop", -90, 20), self._gs("pow_stop"))
@@ -329,10 +334,14 @@ class KeysightPNASim(SimInstrument):
         self.on("SOURce#:POWer#[:LEVel][:IMMediate][:AMPLitude]", self._pow_set, self._pow_get)
         self.on("OUTPut[:STATe]", self._b("outp"), self._gb("outp"))
         self.on("ABORt", lambda a, g: setattr(self, "sweeping", False))
-        self.on("TRIGger[:SEQuence]:SOURce", self._tenum("sour", {"IMM": "IMM", "IMMEDIATE": "IMM", "EXT": "EXT",
-                                                                   "EXTERNAL": "EXT", "MAN": "MAN", "MANUAL": "MAN"}),
-                lambda a, g: self.trig["sour"])
-        self.on("TRIGger[:SEQuence]:SCOPe", self._tenum("scop", {"ALL": "ALL", "CURR": "CURR", "CURRENT": "CURR"}),
+        self.on("TRIGger[:SEQuence]:SOURce",
+                self._tenum("sour", {"INT": "IMM", "INTERNAL": "IMM", "EXT": "EXT",
+                                     "EXTERNAL": "EXT", "MAN": "MAN", "MANUAL": "MAN"}),
+                lambda a, g: {"IMM": "INT", "EXT": "EXT", "MAN": "MAN"}[self.trig["sour"]])
+        self.on("TRIGger[:SEQuence]:SCOPe",
+                self._tenum("scop", {"ALL": "ALL", "GLOB": "ALL", "GLOBAL": "ALL",
+                                     "CURR": "CURR", "CURRENT": "CURR", "ACT": "CURR",
+                                     "ACTIVE": "CURR", "CHAN": "CURR", "CHANNEL": "CURR"}),
                 lambda a, g: self.trig["scop"])
         self.on("TRIGger[:SEQuence]:SLOPe", self._tenum("slop", {"POS": "POS", "POSITIVE": "POS", "NEG": "NEG",
                                                                   "NEGATIVE": "NEG"}),
@@ -341,7 +350,7 @@ class KeysightPNASim(SimInstrument):
                 lambda a, g: self.trig["type"])
         self.on("TRIGger[:SEQuence]:DELay", self._trig_delay, lambda a, g: f"{self.trig['del']:+.11E}")
         self.on("SENSe#:SWEep:TRIGger:MODE", self._tmode_set, lambda a, g: self.stim(self._ch(g))["tmode"])
-        self.on("INITiate#[:IMMediate]", lambda a, g: self.trigger())
+        self.on("INITiate#[:IMMediate]", self._init_imm)
         self.on("STATus:OPERation:PTRansition", lambda a, g: setattr(self, "oper_ptr", int(self.num(a, 0, 65535))),
                 lambda a, g: str(self.oper_ptr))
         self.on("STATus:OPERation:NTRansition", lambda a, g: setattr(self, "oper_ntr", int(self.num(a, 0, 65535))),
@@ -352,6 +361,26 @@ class KeysightPNASim(SimInstrument):
     def _err(self, a, g):
         code, msg = self.errors.popleft() if self.errors else (0, "No error")
         return f'{code:+d},"{msg}"'
+
+    def _mmem_cat(self, a, g) -> str:
+        entries = sorted(self.files) + self.subdirs()
+        return '"' + (",".join(entries) if entries else "NO CATALOG") + '"'
+
+    def _cset_cat(self, a, g) -> str:
+        return '"' + (",".join(sorted(self.csets)) if self.csets else "NO CATALOG") + '"'
+
+    def _recheck_corr(self, st: dict) -> None:
+        name = st.get("cset")
+        if not name or name not in self.csets:
+            return
+        cal = self.csets[name]
+        same = all(st[k] == cal[k] for k in ("start", "stop", "poin", "type"))
+        st["corr"] = same or (
+            st["interp"]
+            and st["type"] == cal["type"]
+            and cal["start"] <= st["start"]
+            and st["stop"] <= cal["stop"]
+        )
 
     # помощники
     @staticmethod
@@ -368,16 +397,23 @@ class KeysightPNASim(SimInstrument):
     def _gb(self, k):
         return lambda a, g: "1" if self.stim(self._ch(g))[k] else "0"
 
-    def _b(self, k):
+    def _b(self, k, recheck_corr: bool = False):
         def fn(a, g):
             st = self.stim(self._ch(g))
             st[k] = self.boolean(a)
             self._auto_time(st)
+            if recheck_corr:
+                self._recheck_corr(st)
         return fn
 
     def _pow_coup_set(self, a, g):
         st = self.stim(self._ch(g))
         st["pow_coup"] = self.boolean(a)
+        if st["pow_coup"]:
+            p1 = st["pow_levels"][1]
+            for k in range(1, self.ports + 1):
+                st["pow_levels"][k] = p1
+            st["pow"] = p1
 
     def _pow_port(self, g) -> int:
         p = int(g[1]) if len(g) > 1 and g[1] else 1
@@ -412,7 +448,7 @@ class KeysightPNASim(SimInstrument):
         st = self.stim(self._ch(g))
         return st["pow_modes"][self._pow_port(g)]
 
-    def _n(self, k, lo, hi, integer=False, auto=None):
+    def _n(self, k, lo, hi, integer=False, auto=None, recheck_corr: bool = False):
         def fn(a, g):
             v = self.num(a, lo, hi)
             target = self.stim(self._ch(g))
@@ -420,6 +456,8 @@ class KeysightPNASim(SimInstrument):
             if auto:
                 target[auto] = False
             self._auto_time(target)
+            if recheck_corr:
+                self._recheck_corr(target)
         return fn
 
     def _bwid_set(self, a, g):
@@ -436,6 +474,7 @@ class KeysightPNASim(SimInstrument):
                 v = self.num(a, 0, self.F_MAX - self.F_MIN)
                 mid = (c["start"] + c["stop"]) / 2
                 c["start"], c["stop"] = max(self.F_MIN, mid - v / 2), min(self.F_MAX, mid + v / 2)
+                self._recheck_corr(c)
                 return
             v = self.num(a, self.F_MIN, self.F_MAX)
             if which == "start":
@@ -445,6 +484,7 @@ class KeysightPNASim(SimInstrument):
             else:
                 half = (c["stop"] - c["start"]) / 2
                 c["start"], c["stop"] = max(self.F_MIN, v - half), min(self.F_MAX, v + half)
+            self._recheck_corr(c)
         return fn
 
     def _form_set(self, a, g):
@@ -572,18 +612,31 @@ class KeysightPNASim(SimInstrument):
 
     def _tmode_set(self, a, g):
         t = a.strip().upper()
-        mode = {"CHAN": "CHAN", "CHANNEL": "CHAN", "SWE": "SWE", "SWEEP": "SWE", "POIN": "POIN", "POINT": "POIN",
-                "TRAC": "TRAC", "TRACE": "TRAC"}.get(t)
+        mode = {
+            "CHAN": "CHAN", "CHANNEL": "CHAN",
+            "SWE": "SWE", "SWEEP": "SWE",
+            "POIN": "POIN", "POINT": "POIN",
+            "TRAC": "TRAC", "TRACE": "TRAC",
+            "SEGM": "SEGM", "SEGMENT": "SEGM",
+        }.get(t)
         if mode is None:
             raise SimError(-224, "Illegal parameter value", ESR_EXE)
         self.stim(self._ch(g))["tmode"] = mode
+        if mode in ("SWE", "POIN"):
+            self.trig["scop"] = "CURR"
 
-    def trigger(self) -> None:
+    def _init_imm(self, a, g):
+        if self.trig["sour"] == "IMM":
+            raise SimError(-211, "Trigger ignored", ESR_EXE)
+        self.trigger(self._ch(g))
+
+    def trigger(self, ch: int = 1) -> None:
         """Импульс на входе внешнего запуска (или INIT:IMM при ручном): в режиме POINT - одна точка."""
         if not self.sweeping:
             return
         self.trig_count += 1
-        points = self.c["poin"] if self.c["tmode"] == "POIN" else 1
+        st = self.stim(ch)
+        points = st["poin"] if st["tmode"] == "POIN" else 1
         if self.trig_count >= points and not self.hold_sweeps:
             self.finish_sweep()
 
@@ -617,12 +670,20 @@ class KeysightPNASim(SimInstrument):
         st = self.stim(self._ch(g))
         if not st["cset"]:
             raise SimError(-221, "Settings conflict; no cal set", ESR_EXE)
-        self.csets[a.strip().strip("'\"")] = dict(self.csets[st["cset"]])
+        dest = a.strip().strip("'\"")
+        if not dest:
+            raise SimError(-224, "Illegal parameter value", ESR_EXE)
+        if dest in self.csets and dest != st["cset"]:
+            raise SimError(-221, "Settings conflict; cal set already exists", ESR_EXE)
+        self.csets[dest] = dict(self.csets[st["cset"]])
 
     # ----------------------------------------------------------- Touchstone (1..4 порта)
     def _snp(self, a, g):
         """Частоты, затем Re и Im каждого S-параметра столбцами (порядок Touchstone 1.x):
-        1 порт - S11; 2 порта - S11 S21 S12 S22; 3/4 порта - построчно S{r}{c}."""
+        1 порт - S11; 2 порта - S11 S21 S12 S22; 3/4 порта - построчно S{r}{c}.
+        Как на реальном PNA: требует выбранное измерение на канале и отдаёт 0.0 для портов-источников,
+        для которых на канале нет активного измерения (если не включена полная коррекция)."""
+        self._cur(g)
         plist = sorted({int(p) for p in a.strip().strip("'\"").split(",") if p.strip()})
         if not plist or any(not (1 <= p <= self.ports) for p in plist) or getattr(self, "snp_form", "RI") != "RI":
             raise SimError(-224, "Illegal parameter value", ESR_EXE)
@@ -631,11 +692,18 @@ class KeysightPNASim(SimInstrument):
             names = [f"S{p1}{p1}", f"S{p2}{p1}", f"S{p1}{p2}", f"S{p2}{p2}"]
         else:
             names = [f"S{r}{c}" for r in plist for c in plist]
-        fs = self.freqs(self._ch(g))
+        ch = self._ch(g)
+        st = self.stim(ch)
+        stim_ports = {int(m["s"][2]) for m in self.meas.values() if m["ch"] == ch}
+        fs = self.freqs(ch)
         out = list(fs)
+        zeros = [0.0] * len(fs)
         for sp in names:
-            vals = [self.s(sp, f) for f in fs]
-            out += [v.real for v in vals] + [v.imag for v in vals]
+            if not st["corr"] and int(sp[2]) not in stim_ports:
+                out += zeros + zeros
+            else:
+                vals = [self.s(sp, f) for f in fs]
+                out += [v.real for v in vals] + [v.imag for v in vals]
         return self._encode_numbers(out)
 
     # ----------------------------------------------------------- калибровка
@@ -664,9 +732,7 @@ class KeysightPNASim(SimInstrument):
                     st["pow_levels"][p] = cal["pow"]
             self._auto_time(st)
         st["cset"] = name
-        same = all(st[k] == cal[k] for k in ("start", "stop", "poin", "type"))
-        st["corr"] = same or (st["interp"] and st["type"] == cal["type"]
-                              and cal["start"] <= st["start"] and st["stop"] <= cal["stop"])
+        self._recheck_corr(st)
 
     def _cset_deact(self, a, g):
         st = self.stim(self._ch(g))
@@ -730,10 +796,12 @@ class KeysightPNASim(SimInstrument):
         return f'"{self.guid["steps"][k - 1]}"'
 
     def _guid_acq(self, a, g):
-        t = a.strip().upper()
-        if not t.startswith("STAN") or not self.guid["steps"]:
+        parts = [p.strip().upper() for p in a.split(",") if p.strip()]
+        if not parts or not parts[0].startswith("STAN") or not self.guid["steps"]:
             raise SimError(-221, "Settings conflict; guided cal not initiated", ESR_EXE)
-        k = int(t[4:] or 0)
+        if len(parts) > 1 and parts[1] not in ("SYNC", "SYNCHRONOUS", "ASYN", "ASYNCHRONOUS"):
+            raise SimError(-224, "Illegal parameter value", ESR_EXE)
+        k = int(parts[0][4:] or 0)
         if not 1 <= k <= len(self.guid["steps"]):
             raise SimError(-222, "Data out of range", ESR_EXE)
         self.guid["done"].add(k)
@@ -741,15 +809,37 @@ class KeysightPNASim(SimInstrument):
         if not self.hold_sweeps:
             self.finish_sweep()
 
-    def _guid_save(self, a, g):
+    def _guid_save_cset(self, a, g):
         gd = self.guid
         if not gd["steps"] or len(gd["done"]) < len(gd["steps"]):
             raise SimError(-221, "Settings conflict; cal not complete", ESR_EXE)
         name = a.split(",")[0].strip().strip("'\"")
+        if name not in self.csets:
+            raise SimError(-224, "Illegal parameter value; no such cal set", ESR_EXE)
         st = self.stim(gd["ch"])
         self.csets[name] = {k: st[k] for k in ("start", "stop", "poin", "type", "cw", "bwid", "pow")}
         st["cset"], st["corr"] = name, True
         gd.update(steps=[], done=set())
+
+    def _guid_save_imm(self, a, g):
+        gd = self.guid
+        if not gd["steps"] or len(gd["done"]) < len(gd["steps"]):
+            raise SimError(-221, "Settings conflict; cal not complete", ESR_EXE)
+        arg = a.strip()
+        if arg:
+            self.boolean(arg)
+        ch = gd["ch"]
+        st = self.stim(ch)
+        reg = f"CH{ch}_CALREG"
+        self.csets[reg] = {k: st[k] for k in ("start", "stop", "poin", "type", "cw", "bwid", "pow")}
+        st["cset"], st["corr"] = reg, True
+        gd.update(steps=[], done=set())
+
+    def _guid_abort(self, a, g):
+        self.guid.update(steps=[], done=set())
+        if not self._has_cont():
+            self.sweeping = False
+            self.oper_cond &= ~16
 
     # ----------------------------------------------------------- файлы состояний
     @staticmethod
@@ -797,10 +887,12 @@ class KeysightPNASim(SimInstrument):
     # ----------------------------------------------------------------- CW / тип развёртки
     def _type_set(self, a, g):
         t = {"LIN": "LIN", "LINEAR": "LIN", "LOG": "LOG", "LOGARITHMIC": "LOG", "POW": "POW", "POWER": "POW",
-             "CW": "CW", "SEGM": "SEGM", "SEGMENT": "SEGM"}.get(a.strip().upper())
+             "CW": "CW", "FIX": "CW", "FIXED": "CW", "SEGM": "SEGM", "SEGMENT": "SEGM"}.get(a.strip().upper())
         if t is None:
             raise SimError(-224, "Illegal parameter value", ESR_EXE)
-        self.stim(self._ch(g))["type"] = t
+        st = self.stim(self._ch(g))
+        st["type"] = t
+        self._recheck_corr(st)
 
     def _cw_set(self, a, g):
         self.stim(self._ch(g))["cw"] = self.num(a, self.F_MIN, self.F_MAX)

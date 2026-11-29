@@ -106,11 +106,16 @@ def slot_magnitude_db(trace: Trace) -> list[float] | None:
     if fmt == "MLOG":
         return list(trace.y)
     if fmt == "LIN_MAG":
-        return [20 * math.log10(max(abs(v), 1e-15)) for v in trace.y]
+        return [
+            20 * math.log10(max(abs(v), 1e-15)) if math.isfinite(v) else math.nan
+            for v in trace.y
+        ]
     if fmt == "SWR":
         out = []
         for v in trace.y:
-            if math.isinf(v) and v > 0:
+            if math.isnan(v):
+                out.append(math.nan)
+            elif math.isinf(v) and v > 0:
                 out.append(0.0)
             elif v >= 1:
                 out.append(20 * math.log10(max((v - 1) / (v + 1), 1e-15)))
@@ -136,13 +141,14 @@ def _sparam_kind(sparam: str | None) -> str | None:
 
 def vna_signal(sparam: str | None, mag_db: list[float], thru_db: float, refl_db: float) -> bool:
     """Есть ли что-то на портах ВАЦ по уровню одного S-параметра (1..4 порта)."""
-    if not mag_db:
+    finite = [v for v in mag_db if math.isfinite(v)]
+    if not finite:
         return False
     kind = _sparam_kind(sparam)
     if kind == "thru":
-        return max(mag_db) >= thru_db
+        return max(finite) >= thru_db
     if kind == "refl":
-        return min(mag_db) <= refl_db
+        return min(finite) <= refl_db
     return False
 
 
@@ -160,7 +166,11 @@ def magnitude_db(trace: Trace) -> Trace:
         return trace
     hypot = math.hypot
     log10 = math.log10
-    y = tuple(20.0 * log10(max(hypot(r, i), 1e-15)) for r, i in zip(trace.y, trace.im))
+    isfinite = math.isfinite
+    y = tuple(
+        20.0 * log10(max(hypot(r, i), 1e-15)) if isfinite(r) and isfinite(i) else math.nan
+        for r, i in zip(trace.y, trace.im)
+    )
     return Trace(trace.x, y, trace.x_unit, "dB", trace.name, trace.timestamp, trace.meta, uniform=trace.uniform)
 
 
@@ -171,35 +181,38 @@ def _trace_has_signal(trace: Trace, sparam: str | None, thru_db: float, refl_db:
         return False
     is_thru = kind == "thru"
     fmt = (trace.meta or {}).get("format")
+    isfinite = math.isfinite
     if trace.is_complex:
         thr = thru_db if is_thru else refl_db
         if thr < -300.0:
-            return is_thru
+            return is_thru and any(isfinite(r) and isfinite(i) for r, i in zip(trace.y, trace.im))
         thr_sq = 10.0 ** (thr / 10.0)
         if is_thru:
-            return any(r * r + i * i >= thr_sq for r, i in zip(trace.y, trace.im))
-        return any(r * r + i * i <= thr_sq for r, i in zip(trace.y, trace.im))
+            return any(isfinite(r) and isfinite(i) and r * r + i * i >= thr_sq for r, i in zip(trace.y, trace.im))
+        return any(isfinite(r) and isfinite(i) and r * r + i * i <= thr_sq for r, i in zip(trace.y, trace.im))
     if fmt == "MLOG":
-        return max(trace.y) >= thru_db if is_thru else min(trace.y) <= refl_db
+        if is_thru:
+            return any(isfinite(v) and v >= thru_db for v in trace.y)
+        return any(isfinite(v) and v <= refl_db for v in trace.y)
     if fmt == "LIN_MAG":
         thr = thru_db if is_thru else refl_db
         if thr < -300.0:
-            return is_thru
+            return is_thru and any(isfinite(v) for v in trace.y)
         lin_thr = 10.0 ** (thr / 20.0)
         if is_thru:
-            return any(abs(v) >= lin_thr for v in trace.y)
-        return any(abs(v) <= lin_thr for v in trace.y)
+            return any(isfinite(v) and abs(v) >= lin_thr for v in trace.y)
+        return any(isfinite(v) and abs(v) <= lin_thr for v in trace.y)
     if fmt == "SWR":
         thr = thru_db if is_thru else refl_db
         if thr >= 0.0:
-            return not is_thru
+            return (not is_thru) and any(isfinite(v) for v in trace.y)
         if thr < -300.0:
-            return is_thru
+            return is_thru and any(isfinite(v) for v in trace.y)
         g = 10.0 ** (thr / 20.0)
         swr_thr = (1.0 + g) / (1.0 - g)
         if is_thru:
-            return any(v >= swr_thr for v in trace.y)
-        return any(v <= swr_thr for v in trace.y)
+            return any(isfinite(v) and v >= swr_thr for v in trace.y)
+        return any(isfinite(v) and v <= swr_thr for v in trace.y)
     mag = slot_magnitude_db(trace)
     return bool(mag is not None and vna_signal(sparam, mag, thru_db, refl_db))
 

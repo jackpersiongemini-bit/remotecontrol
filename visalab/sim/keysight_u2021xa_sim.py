@@ -249,6 +249,8 @@ class KeysightU2021XASim(SimInstrument):
             raise SimError(-224, "Illegal parameter value", ESR_EXE)
         if src == "INT" and self.cfg["det"] == "AVER":
             raise SimError(-221, "Settings conflict", ESR_EXE)
+        if src == "IMM" and self.cfg["trac"]:
+            raise SimError(-221, "Settings conflict", ESR_EXE)
         self.cfg["src"] = src
 
     def _slop_set(self, a, g):
@@ -259,7 +261,7 @@ class KeysightU2021XASim(SimInstrument):
 
     def _del_set(self, a, g):
         val = self.num(a, -1, 1)
-        if val < 0 and self.cfg["src"] == "IMM":
+        if self.cfg["src"] == "IMM":
             raise SimError(-221, "Settings conflict", ESR_EXE)
         self.cfg["del"] = val
 
@@ -327,7 +329,7 @@ class KeysightU2021XASim(SimInstrument):
 
     def _trac_set(self, a, g):
         on = self.boolean(a)
-        if on and (self.cfg["det"] == "AVER" or self.cfg["cont"]):
+        if on and (self.cfg["det"] == "AVER" or self.cfg["cont"] or self.cfg["src"] == "IMM"):
             raise SimError(-221, "Settings conflict", ESR_EXE)
         self.cfg["trac"] = on
         self.trace = None

@@ -602,3 +602,319 @@ def test_coord_instrument_vna_trace_specs_and_activity_monitor(qtbot):
         mon.stop()
         COORD.links.remove(inst)
         inst.shutdown()
+
+
+# ============================================================ 13. Регрессии ревизии драйвера VNA (реальное железо PNA)
+def test_real_pna_trig_sour_int_and_no_imm_error(vna):
+    """Реальный Keysight PNA отвергает ``TRIG:SOUR IMM`` (-224) и ``INIT:IMM`` при ``TRIG:SOUR INT`` (-211)."""
+    drv, sim, rec = vna
+    assert rec.values["trig.source"] == "IMM"
+    assert setp(drv, rec, "trig.source", "EXT") is PStatus.WRITTEN
+    sim.history.clear()
+    assert setp(drv, rec, "trig.source", "IMM") is PStatus.WRITTEN
+    assert "TRIG:SOUR INT" in sim.history
+    assert "TRIG:SOUR IMM" not in sim.history
+
+    # Нажатие Trigger в режиме IMM не шлёт INIT:IMM и не вызывает -211 Trigger ignored
+    sim.history.clear()
+    drv.run_action("trigger")
+    assert not any(c.startswith("INIT") for c in sim.history)
+    assert not rec.errors and not rec.comm
+
+
+def test_front_panel_preset_auto_recovers_binary_format_and_oper_sync(vna):
+    """Если на передней панели PNA нажали Preset (сброс FORM:DATA в ASC,0 и удаление VL_CH*),
+    драйвер восстанавливает REAL,64, регистр OPER и измерения без обрыва сессии."""
+    drv, sim, rec = vna
+    assert setp(drv, rec, "s41.enabled", True) is PStatus.WRITTEN
+    drv.poll()
+    assert isinstance(rec.values["s41.trace"], Trace)
+
+    # Имитируем нажатие Preset на лицевой панели анализатора
+    sim.reset()
+    assert sim.form_data == ("ASC", 0)
+    assert sim.oper_ntr == 0
+    assert "VL_CH1_S41" not in sim.meas
+
+    drv._last_cont_read = 0.0
+    drv.poll()
+    assert drv.state is ConnectionState.CONNECTED
+    assert sim.form_data == ("REAL", 64)
+    assert sim.oper_ntr == 16
+    assert "VL_CH1_S41" in sim.meas
+    t41 = rec.values["s41.trace"]
+    assert isinstance(t41, Trace) and t41.is_complex and len(t41) == 201
+    assert not rec.errors and not rec.comm
+
+
+def test_scpi_nan_inf_sentinels_sanitized_in_traces_formatting_and_activity(vna):
+    """SCPI-99 сентинелы 9.91E+37 / NAN переводятся в math.nan и безопасно проходят форматирование и монитор."""
+    from visalab.coord.activity import _trace_has_signal, slot_magnitude_db, vna_signal
+
+    drv, sim, rec = vna
+    assert setp(drv, rec, "sweep.points", 5) is PStatus.WRITTEN
+
+    orig_sdata = sim.sdata
+    sim.sdata = lambda name: [
+        9.91e37, -9.91e37,
+        0.5, 0.0,
+        0.5, -0.1,
+        math.inf, 0.0,
+        0.4, 0.1,
+    ]
+    try:
+        drv._last_cont_read = 0.0
+        drv.poll()
+    finally:
+        sim.sdata = orig_sdata
+
+    tr = rec.values["s11.trace"]
+    assert math.isnan(tr.y[0]) and math.isnan(tr.im[0])
+    assert math.isnan(tr.y[3]) and tr.im[3] == pytest.approx(0.0)
+    assert tr.y[1] == pytest.approx(0.5)
+
+    for fmt in ("MLOG", "LIN_MAG", "PHASE", "UPHASE", "GDELAY", "SWR", "REAL", "IMAG"):
+        out = format_sparam_trace(tr, VNATraceSpec("t1", 1, "S21", fmt, edel_s=1e-9, smooth=True, smooth_aper=25.0))
+        assert len(out) == 5
+        assert math.isnan(out.y[0])
+        assert math.isfinite(out.y[1])  # соседняя валидная точка не отравлена NaN при сглаживании
+
+    # Ведущий NaN не ослепляет детектор сигнала, а полностью NaN SWR не даёт ложного срабатывания
+    assert _trace_has_signal(tr, "S21", thru_db=-30.0, refl_db=-10.0) is True
+    swr_all_nan = Trace((1e9, 2e9), (math.nan, math.nan), meta={"format": "SWR"})
+    mag = slot_magnitude_db(swr_all_nan)
+    assert mag is not None and all(math.isnan(v) for v in mag)
+    assert vna_signal("S11", mag, thru_db=-30.0, refl_db=-10.0) is False
+    assert _trace_has_signal(swr_all_nan, "S11", thru_db=-30.0, refl_db=-10.0) is False
+
+
+def test_snp_read_stimulates_all_ports_cleans_up_and_preserves_ext_trigger(vna):
+    """snp_read временно создаёт измерения для всех запрошенных портов (чтобы реальный PNA не вернул нули),
+    выбирает измерение на канале, удаляет временные измерения и не сбивает внешний триггер."""
+    drv, sim, rec = vna
+    assert setp(drv, rec, "sweep.points", 11) is PStatus.WRITTEN
+    sim.selected = ""  # ни одно измерение не выбрано на канале 1
+    assert [m["s"] for m in sim.meas.values()] == ["S11"]
+
+    results = []
+    drv.action_done.connect(lambda n, r: results.append((n, r)))
+    drv.run_action("snp_read")
+    sp4 = results[-1][1]
+    assert len(sp4) == 16
+    # Некалиброванные порты 2..4 реально свипировались (не нули!)
+    for sp in ("S14", "S23", "S32", "S44"):
+        tr = sp4[sp]
+        assert any(abs(complex(r, i)) > 1e-3 for r, i in zip(tr.y, tr.im)), sp
+    # Все временные VL_CH1_* измерения удалены после чтения
+    assert [m["s"] for m in sim.meas.values()] == ["S11"]
+
+    # В режиме EXT snp_read не переводит канал обратно в CONT без триггера
+    assert setp(drv, rec, "trig.source", "EXT") is PStatus.WRITTEN
+    drv.run_action("snp_read", "1,2")
+    assert sim.c["mode"] == "SING"  # перевооружён под внешний триггер, а не в CONT
+    assert not rec.errors and not rec.comm
+
+    # В CW развёртке Touchstone отклоняется с понятной ошибкой
+    assert setp(drv, rec, "trig.source", "IMM") is PStatus.WRITTEN
+    assert setp(drv, rec, "sweep.type", "CW") is PStatus.WRITTEN
+    drv.run_action("snp_read", "1,2")
+    assert rec.comm and "Touchstone" in rec.comm[-1]
+
+
+def test_guided_cal_new_vs_overwrite_cset_asyn_and_abort(vna):
+    """Guided-калибровка использует STAN<k>,ASYN, умеет создавать новый cal set (SAVE 0 + CSET:COPY)
+    и перезаписывать существующий (SAVE:CSET), а cal_abort закрывает мастер GUID:ABOR."""
+    drv, sim, rec = vna
+    actions = []
+    drv.action_done.connect(lambda n, r: actions.append((n, r)))
+
+    # 1. Новый cal set (ECal 1 шаг -> GUID:SAVE 0 + CSET:COPY)
+    sim.history.clear()
+    drv.run_action("cal_start", ("APC 3.5 female", "N4691-60004 ECal"))
+    drv.run_action("cal_measure", 1)
+    assert any("GUID:ACQ STAN1,ASYN" in c for c in sim.history)
+    drv.poll()
+    drv.run_action("cal_save", "ECAL_P1")
+    assert any("GUID:SAVE 0" in c for c in sim.history)
+    assert any('CSET:COPY "ECAL_P1"' in c for c in sim.history)
+    assert rec.values["cal.set"] == "ECAL_P1"
+
+    # 2. Перезапись уже существующего cal set -> напрямую GUID:SAVE:CSET
+    sim.history.clear()
+    drv.run_action("cal_start", ("APC 3.5 female", "N4691-60004 ECal"))
+    drv.run_action("cal_measure", 1)
+    drv.poll()
+    drv.run_action("cal_save", "ECAL_P1")
+    assert any('GUID:SAVE:CSET "ECAL_P1"' in c for c in sim.history)
+
+    # 3. Перезапись существующего THRU cal set и очистка временного измерения при cal_abort
+    drv.run_action("cal_start_thru", "S41")
+    drv.run_action("cal_measure", 1)
+    drv.poll()
+    drv.run_action("cal_save", "ECAL_P1")
+    assert "VL_CH1_S41" not in sim.meas  # временное измерение THRU убрано
+
+    drv.run_action("cal_start", ("APC 3.5 female", "N4691-60004 ECal"))
+    sim.history.clear()
+    drv.run_action("cal_abort")
+    assert any("GUID:ABOR" in c for c in sim.history)
+    assert sim.guid["steps"] == []
+    assert not rec.errors and not rec.comm
+
+
+def test_empty_mmem_catalog_filters_no_catalog(vna):
+    """Пустая папка на PNA возвращает ``"NO CATALOG"`` — она не должна попадать в список подпапок."""
+    drv, sim, rec = vna
+    actions = []
+    drv.action_done.connect(lambda n, r: actions.append((n, r)))
+    lab_dir = sim.cdir + "\\Lab"
+    assert setp(drv, rec, "state.dir", lab_dir) is PStatus.WRITTEN
+    drv.run_action("state_dirs")
+    path, subdirs = actions[-1][1]
+    assert path == lab_dir and subdirs == []
+    drv.run_action("state_list")
+    assert actions[-1][1] == []
+    assert not rec.errors
+
+
+def test_x_axis_computed_fallback_for_power_cw_and_second_channel(vna):
+    """При откате на расчётную ось X развёртка POWER читает SOUR<c>:POW:STAR?/STOP?, а второй канал — свои точки."""
+    drv, sim, rec = vna
+    drv._x_query_mode = "computed"
+    drv.run_action("chan_create", 2)
+    assert setp(drv, rec, "sweep.points", 21) is PStatus.WRITTEN
+    assert setp(drv, rec, "stim.channel", 1) is PStatus.WRITTEN
+    assert setp(drv, rec, "sweep.points", 11) is PStatus.WRITTEN
+    assert setp(drv, rec, "sweep.type", "POWER") is PStatus.WRITTEN
+    assert setp(drv, rec, "power.start", -15.0) is PStatus.WRITTEN
+    assert setp(drv, rec, "power.stop", 5.0) is PStatus.WRITTEN
+    assert setp(drv, rec, "s.all_active", "1:S11,2:S21") is PStatus.WRITTEN
+
+    emitted: dict[tuple[int, str], Trace] = {}
+    drv.param_updated.connect(
+        lambda k, v: emitted.__setitem__((int(v.meta["channel"]), v.name), v)
+        if k.endswith(".trace") and isinstance(v, Trace) else None
+    )
+    drv._x_cache.clear()
+    drv._last_cont_read = 0.0
+    drv.poll()
+
+    tr1 = emitted[(1, "S11")]
+    tr2 = emitted[(2, "S21")]
+    assert tr1.x_unit == "dBm" and len(tr1.x) == 11
+    assert tr1.x[0] == pytest.approx(-15.0) and tr1.x[-1] == pytest.approx(5.0)
+    assert tr2.x_unit == "Hz" and len(tr2.x) == 21
+    assert not rec.errors
+
+
+def test_deactivated_channel_put_on_hold_and_chan_delete_prunes_traces(vna):
+    """Неактивный второй канал переводится в HOLD, а удаление канала гасит пустое окно и чистит трассу."""
+    drv, sim, rec = vna
+    drv.run_action("chan_create", 2)
+    assert setp(drv, rec, "stim.channel", 1) is PStatus.WRITTEN
+    assert setp(drv, rec, "s.all_active", "1:S11,2:S21") is PStatus.WRITTEN
+    assert sim.stim(1)["mode"] == "CONT" and sim.stim(2)["mode"] == "CONT"
+    drv._last_cont_read = 0.0
+    drv.poll()
+    assert isinstance(rec.values["s21.trace"], Trace)
+
+    # Отключаем чтение с канала 2 -> канал 2 уходит в HOLD, чтобы не тормозить развёртку CH1
+    assert setp(drv, rec, "s.all_active", "1:S11") is PStatus.WRITTEN
+    assert sim.stim(2)["mode"] == "HOLD"
+    assert rec.values["s21.trace"] is None
+
+    # Снова активируем 2:S21 и удаляем канал 2 целиком
+    assert setp(drv, rec, "s.all_active", "1:S11,2:S21") is PStatus.WRITTEN
+    drv._last_cont_read = 0.0
+    drv.poll()
+    assert 2 in sim.windows
+    drv.run_action("chan_delete", 2)
+    assert 2 not in sim.windows
+    assert rec.values["s21.trace"] is None
+    assert not rec.errors
+
+
+def test_proxy_clears_channel_traces_on_disconnect_and_isolates_channels(qtbot):
+    """InstrumentProxy очищает _channel_traces при отключении и не смешивает трассы разных каналов."""
+    sim = KeysightPNASim(ports=4)
+    proxy = InstrumentProxy(KeysightPNA, SimTransport(sim))
+    try:
+        proxy.open()
+        _wait(qtbot, lambda: proxy.is_connected and proxy.sparam_trace("S11") is not None)
+        proxy.action("chan_create", 2)
+        _wait(qtbot, lambda: 2 in proxy.channels_list())
+        proxy.set("stim.channel", 1)
+        proxy.set_channel_sparams([(1, "S11"), (2, "S21")])
+        _wait(qtbot, lambda: proxy.channel_trace(2, "S21") is not None and proxy.value("stim.channel") == 1)
+
+        # На канале 1 S21 не активен -> sparam_trace("S21") не должен отдавать чужую трассу канала 2
+        assert proxy.sparam_trace("S21") is None
+        assert set(proxy.sparam_traces()) == {"S11"}
+
+        proxy.close()
+        _wait(qtbot, lambda: not proxy.is_connected)
+        assert proxy.channel_traces() == {}
+    finally:
+        proxy.shutdown()
+
+
+def test_port_detection_sour_cat_fallback_and_default_model_limits(make):
+    """На старых прошивках без SYST:CAP:HARD:PORT:COUN? число портов определяется по SOUR:CAT?;
+    без указания модели доступны частоты > 20 ГГц и > 32001 точек (N5224A / N5222A)."""
+    from visalab.sim.base import ESR_CME, SimError
+
+    sim = KeysightPNASim(ports=4)
+    sim.F_MAX = 43.5e9
+    sim.c["stop"] = 43.5e9
+    sim._handlers = [
+        (p, s, g) for p, s, g in sim._handlers
+        if "PORT" not in p or "COUNt" not in p
+    ]
+    sim.on("SYSTem:CAPability:HARDware:PORTs:COUNt",
+           get=lambda a, g: (_ for _ in ()).throw(SimError(-113, "Undefined header", ESR_CME)))
+
+    drv, sim, rec = make(KeysightPNA, KeysightPNASim, sim=sim)
+    assert drv.ports == 4
+    assert setp(drv, rec, "freq.stop", 40e9) is PStatus.WRITTEN
+    assert setp(drv, rec, "sweep.points", 50001) is PStatus.WRITTEN
+    assert not rec.errors
+
+
+def test_sim_bench_4_port_vna_cw_generator(vna):
+    """SimBench берёт мощность именно активного CW-порта (1..4) и молчит при выключенном OUTP."""
+    from visalab.sim import SimBench
+
+    drv, sim, rec = vna
+    bench = SimBench(generators=[sim], loss_db=10.0)
+    assert setp(drv, rec, "source.power_coupled", False) is PStatus.WRITTEN
+    assert setp(drv, rec, "source.power_p1", -20.0) is PStatus.WRITTEN
+    assert setp(drv, rec, "source.power_p4", 3.0) is PStatus.WRITTEN
+    assert setp(drv, rec, "freq.cw", 5e9) is PStatus.WRITTEN
+    assert setp(drv, rec, "gen.port", 4) is PStatus.WRITTEN
+    assert setp(drv, rec, "gen.state", True) is PStatus.WRITTEN
+
+    assert bench.tones() == [(5e9, pytest.approx(-7.0))]
+    assert setp(drv, rec, "rf.output", False) is PStatus.WRITTEN
+    assert bench.tones() == []
+
+
+def test_front_vna_snp_button_reenabled_after_error(qtbot, tmp_path):
+    """При отказе snp_read (например, в режиме CW) кнопка SNP SAVE мигает ERROR и разблокируется."""
+    from PyQt6.QtCore import QSettings
+    from visalab.front import VNAWindow
+
+    settings = QSettings(str(tmp_path / "vna.ini"), QSettings.Format.IniFormat)
+    sim = KeysightPNASim(ports=4)
+    inst = Instrument(InstrumentProxy(KeysightPNA, SimTransport(sim)))
+    win = VNAWindow(inst, settings)
+    try:
+        inst.open()
+        _wait(qtbot, lambda: inst.is_connected and win.s2p_button.isEnabled())
+        inst.set("sweep.type", "CW")
+        _wait(qtbot, lambda: inst.value("sweep.type") == "CW")
+
+        win.save_snp()
+        _wait(qtbot, lambda: win.s2p_button.text() == "ERROR" and win.s2p_button.isEnabled())
+    finally:
+        win.close()
+        inst.shutdown()

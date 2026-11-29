@@ -1454,8 +1454,7 @@ class VNAWindow(InstrumentWindow):
                              "(one fresh sweep; folder and name - PC / NAME)")
                 b.clicked.connect(self.save_snp)
                 for sig in (proxy.comm_error, proxy.instrument_error, proxy.refused):
-                    sig.connect(lambda *_a: (not sip.isdeleted(self)) and self.s2p_button.text() == "…"
-                                and self._flash("ERROR", self.s2p_button))
+                    sig.connect(self._on_s2p_error)
                 proxy.state_changed.connect(self._on_s2p_state)
                 b.setEnabled(proxy.is_connected)
                 export_row.append(PanelLine("SNP", b))
@@ -1490,6 +1489,13 @@ class VNAWindow(InstrumentWindow):
         if not self.proxy.is_connected and self.s2p_button.text() == "…":
             self.s2p_button.setText("SAVE")
         self.s2p_button.setEnabled(self.proxy.is_connected and self.s2p_button.text() != "…")
+
+    def _on_s2p_error(self, *_a) -> None:
+        if sip.isdeleted(self) or not hasattr(self, "s2p_button"):
+            return
+        if self.s2p_button.text() == "…":
+            self.s2p_button.setEnabled(self.proxy.is_connected)
+            self._flash("ERROR", self.s2p_button)
 
     def _source_cal_freq(self) -> float | None:
         p = self.proxy

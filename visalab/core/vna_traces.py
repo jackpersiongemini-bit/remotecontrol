@@ -136,36 +136,74 @@ def format_sparam_trace(raw: Trace, spec: VNATraceSpec) -> Trace:
     # 1. Электрическая задержка (компенсация линейного набега фазы кабеля / оснастки)
     if spec.edel_s != 0.0 and raw.x_unit == "Hz":
         two_pi_tau = 2.0 * math.pi * spec.edel_s
-        vals = [z * cmath.exp(1j * two_pi_tau * f) for z, f in zip(vals, xs)]
+        vals = [
+            z * cmath.exp(1j * two_pi_tau * f)
+            if math.isfinite(z.real) and math.isfinite(z.imag) and math.isfinite(f)
+            else complex(math.nan, math.nan)
+            for z, f in zip(vals, xs)
+        ]
 
     # 2. Пересчёт в выбранный формат
     fmt = spec.fmt
     if fmt == "MLOG":
-        out = [20.0 * math.log10(max(abs(z), 1e-15)) for z in vals]
+        out = [
+            20.0 * math.log10(max(abs(z), 1e-15))
+            if math.isfinite(z.real) and math.isfinite(z.imag)
+            else math.nan
+            for z in vals
+        ]
     elif fmt == "LIN_MAG":
-        out = [abs(z) for z in vals]
+        out = [
+            abs(z) if math.isfinite(z.real) and math.isfinite(z.imag) else math.nan
+            for z in vals
+        ]
     elif fmt in ("PHASE", "UPHASE"):
-        ph = [math.degrees(cmath.phase(z)) for z in vals]
+        ph = [
+            math.degrees(cmath.phase(z))
+            if math.isfinite(z.real) and math.isfinite(z.imag)
+            else math.nan
+            for z in vals
+        ]
         if fmt == "UPHASE" and len(ph) > 1:
-            unwrapped = [ph[0]]
+            unwrapped: list[float] = []
             off = 0.0
-            for a, b in zip(ph, ph[1:]):
-                d = b - a
-                if d > 180.0:
-                    off -= 360.0
-                elif d < -180.0:
-                    off += 360.0
+            prev: float | None = None
+            for b in ph:
+                if not math.isfinite(b):
+                    unwrapped.append(math.nan)
+                    continue
+                if prev is not None:
+                    d = b - prev
+                    if d > 180.0:
+                        off -= 360.0
+                    elif d < -180.0:
+                        off += 360.0
+                prev = b
                 unwrapped.append(b + off)
             out = unwrapped
         else:
             out = ph
     elif fmt == "GDELAY":
-        ph = [cmath.phase(z) for z in vals]
+        ph = [
+            cmath.phase(z)
+            if math.isfinite(z.real) and math.isfinite(z.imag)
+            else math.nan
+            for z in vals
+        ]
         out = []
         for i in range(n):
-            j0, j1 = max(0, i - 1), min(n - 1, i + 1)
+            if not math.isfinite(ph[i]):
+                out.append(math.nan)
+                continue
+            j0 = i - 1 if (i > 0 and math.isfinite(ph[i - 1])) else i
+            j1 = i + 1 if (i + 1 < n and math.isfinite(ph[i + 1])) else i
+            if j0 == j1:
+                out.append(math.nan)
+                continue
             df = xs[j1] - xs[j0]
-            if df != 0.0:
+            if not math.isfinite(df):
+                out.append(math.nan)
+            elif df != 0.0:
                 dphi = math.remainder(ph[j1] - ph[j0], 2.0 * math.pi)
                 out.append(-dphi / (2.0 * math.pi * df))
             else:
@@ -173,21 +211,27 @@ def format_sparam_trace(raw: Trace, spec: VNATraceSpec) -> Trace:
     elif fmt == "SWR":
         out = []
         for z in vals:
-            mag = min(abs(z), 1.0 - 1e-9)
-            out.append((1.0 + mag) / (1.0 - mag))
+            if not (math.isfinite(z.real) and math.isfinite(z.imag)):
+                out.append(math.nan)
+            else:
+                mag = min(abs(z), 1.0 - 1e-9)
+                out.append((1.0 + mag) / (1.0 - mag))
     elif fmt == "REAL":
-        out = [z.real for z in vals]
+        out = [z.real if math.isfinite(z.real) else math.nan for z in vals]
     else:  # IMAG
-        out = [z.imag for z in vals]
+        out = [z.imag if math.isfinite(z.imag) else math.nan for z in vals]
 
     # 3. Сглаживание (скользящее среднее по апертуре % точек)
     if spec.smooth and n >= 3:
         half = max(1, round(spec.smooth_aper / 100.0 * n)) // 2 or 1
         smoothed: list[float] = []
         for i in range(n):
+            if not math.isfinite(out[i]):
+                smoothed.append(math.nan)
+                continue
             lo, hi = max(0, i - half), min(n, i + half + 1)
-            seg = out[lo:hi]
-            smoothed.append(sum(seg) / len(seg))
+            seg = [v for v in out[lo:hi] if math.isfinite(v)]
+            smoothed.append(sum(seg) / len(seg) if seg else math.nan)
         out = smoothed
 
     meta = {

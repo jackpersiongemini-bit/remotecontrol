@@ -44,7 +44,7 @@ FEEDS = {1: ("meas.power", "POW:AVER"),
          2: ("meas.peak", "POW:PEAK"),
          3: ("meas.ptav", "POW:PTAV")}
 #: аппаратный строб ``... ON SWEEP<n>`` включается только для внешнего триггера EXT;
-#: режим INT (LEVEL) реализован программно по точкам TRAC:DATA? поверх свободного запуска IMM
+#: режим INT (LEVEL) реализован программно по точкам TRAC:DATA? поверх запуска BUS (+ *TRG)
 GATED_SOURCES = ("EXT",)
 RESULT_KEYS = tuple(k for k, _ in FEEDS.values()) + ("trace",)
 #: параметры запуска / строба: их смена в триггерном режиме делает прежний результат неактуальным
@@ -224,11 +224,12 @@ class KeysightU2021XA(VISAInstrument):
         det = "NORMAL" if self.query("DET:FUNC?").strip().upper().startswith("NORM") else "AVERAGE"
         hw_src = self._params["trig.source"].from_scpi(self.query("TRIG:SOUR?"))
         if hw_src == "INT":
-            # Аппаратный INT не используем: переводим физический датчик в IMM, оставляя режим LEVEL (INT) программным
+            # Аппаратный INT не используем: переводим физический датчик в BUS (для TRAC:STAT ON + *TRG),
+            # оставляя режим LEVEL (INT) программным
             if det != "NORMAL":
                 self.write("DET:FUNC NORM")
                 det = "NORMAL"
-            self.write("TRIG:SOUR IMM")
+            self.write("TRIG:SOUR BUS")
         self._values["detector"] = det
         self._values["trig.source"] = hw_src
         self._configure_feeds(det, hw_src)
@@ -287,6 +288,12 @@ class KeysightU2021XA(VISAInstrument):
     def _free_run(self) -> bool:
         return self._values.get("trig.source", "IMM") == "IMM"
 
+    @property
+    def _uses_bus_trace(self) -> bool:
+        """Для захвата трассы в LEVEL и FREE+TRAC датчик держится в TRIG:SOUR BUS (+ *TRG),
+        чтобы не ловить -221 на TRAC:STAT ON / TRAC:DATA? при TRIG:SOUR IMM."""
+        return self._sw_level or (self._free_run and self._user_tracing)
+
     def is_triggered_mode(self) -> bool:
         return (not self._free_run) or (not self._continuous)
 
@@ -320,11 +327,11 @@ class KeysightU2021XA(VISAInstrument):
         return min(1.0, max(25e-9, base, need))
 
     def _enter_sw_level_hw(self) -> None:
-        """Перевести физический датчик в чистый быстрый захват трассы без -221 и без таймаутов:
-        INIT:CONT OFF -> ABOR -> AVER OFF (иначе несинхронное усреднение размазывает импульсы и вешает INIT)
-        -> TRIG:DEL 0 -> TRAC:STAT ON -> SENS:TRAC:OFFS:TIME 0 -> SENS:TRAC:TIME <окно>."""
+        """Перевести физический датчик в чистый быстрый захват трассы через TRIG:SOUR BUS без -221 и таймаутов:
+        INIT:CONT OFF -> ABOR -> TRIG:SOUR BUS -> AVER:COUN 1 -> TRAC:STAT ON -> SENS:TRAC:OFFS:TIME 0 -> SENS:TRAC:TIME."""
         self.write("INIT:CONT OFF")
         self.write("ABOR")
+        self.write("TRIG:SOUR BUS")
         if self._saved_hw_avg is None:
             self._saved_hw_avg = (
                 bool(self._values.get("avg.state", True)),
@@ -333,8 +340,6 @@ class KeysightU2021XA(VISAInstrument):
             )
         self.write("AVER:COUN:AUTO OFF")
         self.write("AVER:COUN 1")
-        self.write("AVER OFF")
-        self.write("TRIG:DEL 0")
         self.write("TRAC:STAT ON")
         self.write("SENS:TRAC:OFFS:TIME 0")
         target_t = self._desired_sw_trace_time()
@@ -362,12 +367,11 @@ class KeysightU2021XA(VISAInstrument):
             self.write(f"TRIG:HOLD {self._params['trig.holdoff'].to_scpi(self._sw_trig_holdoff)}")
             self.write(f"SWE1:OFFS:TIME {self._params['gate.start'].to_scpi(self._sw_gate_start)}")
             self.write(f"SWE1:TIME {self._params['gate.length'].to_scpi(self._sw_gate_length)}")
-        elif new_src == "IMM":
-            safe_del = max(0.0, self._sw_trig_delay) if new_det == "AVERAGE" or new_src == "IMM" else self._sw_trig_delay
-            self.write(f"TRIG:DEL {self._params['trig.delay'].to_scpi(safe_del)}")
         if new_det == "NORMAL":
             self.write("INIT:CONT OFF")
             if self._user_tracing:
+                if new_src == "IMM":
+                    self.write("TRIG:SOUR BUS")
                 self.write("TRAC:STAT ON")
                 user_t = float(self._values.get("trace.time") or 100e-6)
                 self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
@@ -390,17 +394,21 @@ class KeysightU2021XA(VISAInstrument):
         else:
             self.write("INIT:CONT OFF")
             if self._user_tracing:
+                if self._free_run:
+                    self.write("TRIG:SOUR BUS")
                 self.write("TRAC:STAT ON")
                 user_t = float(self._values.get("trace.time") or 100e-6)
                 if abs(self._hw_trace_time - user_t) > 1e-12:
                     self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
                     self._hw_trace_time = user_t
             else:
+                self.write("TRAC:STAT OFF")
                 user_t = float(self._values.get("trace.time") or 100e-6)
                 if abs(self._hw_trace_time - user_t) > 1e-12:
                     self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
                     self._hw_trace_time = user_t
-                self.write("TRAC:STAT OFF")
+                if self._free_run:
+                    self.write("TRIG:SOUR IMM")
 
     def _clear_sw_avg(self) -> None:
         """Сбросить накопленные буферы скользящего окна программного усреднения."""
@@ -564,10 +572,9 @@ class KeysightU2021XA(VISAInstrument):
                     super().write_param(spec, value)
             elif key == "trig.delay":
                 self._sw_trig_delay = float(value)
-                if not self._sw_level:
-                    if self._values.get("trig.source") == "EXT" or self._sw_trig_delay >= 0.0:
-                        super().write_param(spec, value)
-                else:
+                if self._values.get("trig.source") == "EXT":
+                    super().write_param(spec, value)
+                elif self._sw_level:
                     self._sync_hw_trace_for_mode()
             elif key == "trig.holdoff":
                 self._sw_trig_holdoff = float(value)
@@ -624,7 +631,7 @@ class KeysightU2021XA(VISAInstrument):
                     self._arm()
 
     def _set_tracing(self, on: bool, rearm: bool = True) -> None:
-        """Трасса требует DET NORM и INIT:CONT OFF: режим датчика переключается сам."""
+        """Трасса требует DET NORM, INIT:CONT OFF и триггерный источник (в FREE переводим датчик на BUS + *TRG)."""
         try:
             self._user_tracing = bool(on)
             if on and not self._normal:
@@ -633,6 +640,8 @@ class KeysightU2021XA(VISAInstrument):
             self.write("INIT:CONT OFF")
             self._abort()
             hw_on = bool(on) or self._sw_level
+            if hw_on and self._free_run:
+                self.write("TRIG:SOUR BUS")
             super().write_param(self._params["trace.state"], hw_on)
             self._values["trace.state"] = bool(on)
             if hw_on and not self._sw_level:
@@ -641,6 +650,8 @@ class KeysightU2021XA(VISAInstrument):
                 self._hw_trace_time = user_t
                 self.write(f"SENS:TRAC:OFFS:TIME {self._params['trace.offset'].to_scpi(self._sw_trace_offset)}")
             if not hw_on:
+                if self._free_run:
+                    self.write("TRIG:SOUR IMM")
                 self._results["trace"] = None
                 self._publish("trace", None)
         finally:
@@ -649,7 +660,7 @@ class KeysightU2021XA(VISAInstrument):
 
     def _change_mode(self, spec: Param, value: Any, rearm: bool = True) -> None:
         """Смена запуска/режима без аппаратного TRIG:SOUR INT:
-        для LEVEL (INT) физический датчик ставится в DET NORM + TRIG:SOUR IMM + AVER OFF + TRAC:STAT ON."""
+        для LEVEL (INT) физический датчик ставится в DET NORM + TRIG:SOUR BUS + AVER:COUN 1 + TRAC:STAT ON."""
         det = self._values.get("detector", "NORMAL")
         src = self._values.get("trig.source", "IMM")
         if spec.key == "detector":
@@ -658,16 +669,17 @@ class KeysightU2021XA(VISAInstrument):
         else:
             new_src = value
             new_det = "NORMAL" if value == "INT" else det
-        hw_new_src = "IMM" if new_src == "INT" else new_src
+        hw_new_src = "BUS" if (new_src == "INT" or (new_src == "IMM" and self._user_tracing and new_det == "NORMAL")) else new_src
         leaving_sw_level = (src == "INT" and new_src != "INT")
+        want_hw_trace = (new_det == "NORMAL") and (new_src == "INT" or self._user_tracing)
         try:
             self.write("INIT:CONT OFF")
             self.write("ABOR")
             if src in GATED_SOURCES and new_src not in GATED_SOURCES:
                 self._configure_feeds(det, new_src)  # снять строб, пока источник ещё EXT
+            if not want_hw_trace and (self._user_tracing or src == "INT"):
+                self.write("TRAC:STAT OFF")          # выключить трассу ДО смены DET/TRIG:SOUR IMM
             if new_det == "AVERAGE":
-                if self._user_tracing or src == "INT":
-                    self.write("TRAC:STAT OFF")
                 self._user_tracing = False
                 self._values["trace.state"] = False
                 self._publish("trace.state", False)
@@ -715,8 +727,10 @@ class KeysightU2021XA(VISAInstrument):
             return self._sw_avg_trace
         if spec.key == "trig.source":
             hw = super().read_param_raw(spec)
-            if self._sw_level and hw == "IMM":
+            if self._sw_level and hw in ("IMM", "BUS"):
                 return "INT"
+            if self._free_run and self._user_tracing and hw == "BUS":
+                return "IMM"
             return hw
         if spec.key == "trig.level":
             return self._sw_trig_level
@@ -790,8 +804,8 @@ class KeysightU2021XA(VISAInstrument):
         self._sync_poll_timer()
 
     def _arm(self) -> None:
-        if self._sw_level:
-            # В программном LEVEL захват запускаем неблокирующим arm_opc("INIT") в poll(),
+        if self._uses_bus_trace:
+            # В LEVEL и FREE+TRAC захват запускаем неблокирующим arm_opc("INIT", "*TRG") в poll(),
             # чтобы не копить устаревший кадр и никогда не блокировать поток через *OPC?.
             self._opc_pending = False
             self.opc_latched = False
@@ -1034,9 +1048,9 @@ class KeysightU2021XA(VISAInstrument):
             return
         if not self._armed:
             return
-        if self._sw_level:
+        if self._uses_bus_trace:
             if not self._opc_pending:
-                self.arm_opc("INIT")
+                self.arm_opc("INIT", "*TRG")
             if self.opc_done():
                 self._set_armed(False)
                 try:
@@ -1062,9 +1076,14 @@ class KeysightU2021XA(VISAInstrument):
             self._publish("meas.continuous", False)
             self._abort()
             self.write("INIT:CONT OFF")
-            if self._free_run or self._sw_level:    # IMM / программный LEVEL: захват сразу
+            if self._uses_bus_trace:                # LEVEL или FREE+TRAC: программный BUS-триггер
                 if self._sw_level:
                     self._clear_results()
+                self.write("INIT")
+                self.write("*TRG")
+                self.query("*OPC?")
+                self._fetch()
+            elif self._free_run:                    # IMM без трассы: захват сразу
                 self.write("INIT")
                 self.query("*OPC?")
                 self._fetch()

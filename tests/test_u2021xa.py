@@ -111,7 +111,7 @@ def test_param_change_rearms(pm):
     setp(drv, rec, "trig.level", -10.0)
     setp(drv, rec, "trig.source", "INT")
     setp(drv, rec, "freq", 1e9)
-    assert sim.cfg["src"] == "IMM" and rec.values["meas.armed"] is True
+    assert sim.cfg["src"] == "BUS" and rec.values["meas.armed"] is True
 
 
 def test_zero_uses_long_timeout(pm):
@@ -135,11 +135,11 @@ def test_gate_feeds_follow_trigger_source(pm):
     drv, sim, rec = pm
     setp(drv, rec, "trig.level", -10.0)
     setp(drv, rec, "trig.source", "INT")
-    # Программный LEVEL не включает аппаратный ON SWEEP1 и держит датчик в IMM + TRAC:STAT ON
-    assert sim.cfg["src"] == "IMM" and sim.cfg["trac"] is True
+    # Программный LEVEL не включает аппаратный ON SWEEP1 и держит датчик в BUS + TRAC:STAT ON
+    assert sim.cfg["src"] == "BUS" and sim.cfg["trac"] is True
     assert sim.feeds[1] == "POW:AVER" and sim.feeds[3] == "POW:PTAV"
     setp(drv, rec, "trig.source", "IMM")
-    assert sim.feeds[1] == "POW:AVER" and sim.cfg["trac"] is False and not rec.errors
+    assert sim.feeds[1] == "POW:AVER" and sim.cfg["src"] == "IMM" and sim.cfg["trac"] is False and not rec.errors
     setp(drv, rec, "trig.source", "EXT")
     setp(drv, rec, "detector", "AVERAGE")              # EXT + AVER разрешено, строб у среднего остаётся
     assert sim.feeds[1] == "POW:AVER ON SWEEP1" and not rec.errors
@@ -173,13 +173,15 @@ def test_time_domain_trace(pm):
 
 
 def test_level_mode_stops_free_run_and_disables_auto_level(pm):
-    """Переход FREE RUN -> LEVEL переводит датчик в INIT:CONT OFF + IMM + TRAC:STAT ON без TRIG:SOUR INT / TRIG:LEV."""
+    """Переход FREE RUN -> LEVEL переводит датчик в INIT:CONT OFF + BUS + TRAC:STAT ON без TRIG:SOUR INT / TRIG:LEV / TRIG:DEL."""
     drv, sim, rec = pm
     del sim.history[:]
     assert setp(drv, rec, "trig.source", "INT") is PStatus.WRITTEN
     assert "INIT:CONT OFF" in sim.history
     assert "TRIG:SOUR INT" not in sim.history
-    assert sim.cfg["src"] == "IMM" and sim.cfg["trac"] is True and not rec.errors
+    assert not any(c.startswith("TRIG:DEL") for c in sim.history)
+    assert sim.history.index("TRIG:SOUR BUS") < sim.history.index("TRAC:STAT ON")
+    assert sim.cfg["src"] == "BUS" and sim.cfg["trac"] is True and not rec.errors
     del sim.history[:]
     assert setp(drv, rec, "trig.level", -12.0) is PStatus.WRITTEN
     assert not any(c.startswith("TRIG:LEV") for c in sim.history)
@@ -368,8 +370,8 @@ def test_software_sliding_window_averaging(pm):
 
 
 def test_level_no_221_no_blocking_opc_and_single_offset(make):
-    """LEVEL: без -221 (порядок TRAC:STAT ON -> SENS:TRAC:TIME, без TRIG:HOLD/отриц. TRIG:DEL в IMM),
-    без блокирующего *OPC? в poll(), аппаратное AVER выкл. на время LEVEL, и поправка учитывается ровно 1 раз."""
+    """LEVEL: без -221 (TRIG:SOUR BUS -> TRAC:STAT ON -> SENS:TRAC:TIME, без TRIG:DEL/TRIG:HOLD в IMM/LEVEL),
+    без блокирующего *OPC? в poll(), аппаратное усреднение = 1, и поправка учитывается ровно 1 раз."""
     sim = KeysightU2021XASim()
     # Имитируем оставшиеся на датчике аппаратные поправки до подключения
     sim.cfg["gain2"] = 15.0
@@ -391,32 +393,67 @@ def test_level_no_221_no_blocking_opc_and_single_offset(make):
     drv.poll()
     assert rec.values["meas.power"] == pytest.approx(0.0, abs=0.05)
 
-    # Переход в LEVEL без ручной настройки GLEN: аппаратное AVER выкл., TRAC:STAT ON до SENS:TRAC:TIME
+    # Переход в LEVEL без ручной настройки GLEN: TRIG:SOUR BUS до TRAC:STAT ON до SENS:TRAC:TIME, без TRIG:DEL
     del sim.history[:]
     assert setp(drv, rec, "trig.source", "INT") is PStatus.WRITTEN
-    assert sim.cfg["aver"] is False and sim.cfg["coun"] == 1
+    assert sim.cfg["src"] == "BUS" and sim.cfg["coun"] == 1 and sim.cfg["coun_auto"] is False
+    assert not any(c.startswith("TRIG:DEL") for c in sim.history)
+    assert sim.history.index("TRIG:SOUR BUS") < sim.history.index("TRAC:STAT ON")
     assert sim.history.index("TRAC:STAT ON") < next(i for i, c in enumerate(sim.history) if c.startswith("SENS:TRAC:TIME"))
     assert not rec.errors
 
-    # Запись параметров запуска/строба в LEVEL не шлёт конфликтующие команды в IMM (-221)
+    # Запись параметров запуска/строба в LEVEL не шлёт конфликтующие команды (-221)
     assert setp(drv, rec, "trig.delay", -5e-6) is PStatus.WRITTEN
     assert setp(drv, rec, "trig.holdoff", 10e-6) is PStatus.WRITTEN
     assert setp(drv, rec, "trace.offset", -10e-6) is PStatus.WRITTEN
     assert not rec.errors
 
-    # poll() в LEVEL неблокирующий (INIT + *OPC, без *OPC?), читает FETC1? перед TRAC:DATA?,
+    # poll() в LEVEL неблокирующий (INIT + *TRG + *OPC, без *OPC?), читает FETC1? перед TRAC:DATA?,
     # измеряет полку 10 мкс импульса (+20 dBm = -5 + 25, ровно 1× поправка)
     del sim.history[:]
     drv.poll()
     assert "*OPC?" not in sim.history
-    assert "INIT" in sim.history and "*OPC" in sim.history
+    assert "INIT" in sim.history and "*TRG" in sim.history and "*OPC" in sim.history
+    assert sim.history.index("INIT") < sim.history.index("*TRG") < sim.history.index("*OPC")
     assert any(c.startswith("FETC1?") for c in sim.history)
     assert rec.values["meas.power"] == pytest.approx(20.0, abs=0.1)
     assert rec.values["meas.peak"] == pytest.approx(20.0, abs=0.1)
     assert max(rec.values["trace"].y) == pytest.approx(20.0, abs=0.1)
     assert not rec.errors
 
-    # Выход из LEVEL в FREE восстанавливает аппаратное AVER
+    # Выход из LEVEL в FREE: TRAC:STAT OFF обязательно до TRIG:SOUR IMM, аппаратное AVER восстанавливается
+    del sim.history[:]
     assert setp(drv, rec, "trig.source", "IMM") is PStatus.WRITTEN
-    assert sim.cfg["aver"] is True
+    assert sim.history.index("TRAC:STAT OFF") < sim.history.index("TRIG:SOUR IMM")
+    assert sim.cfg["src"] == "IMM" and sim.cfg["trac"] is False and sim.cfg["coun_auto"] is True
     assert not rec.errors
+
+
+def test_pyvisa_discard_input_skips_read_when_mav_zero():
+    """discard_input() на USBTMC/GPIB проверяет бит MAV (0x10) перед read_raw(), чтобы не вызывать -420 Query UNTERMINATED."""
+    from visalab.transport import PyVisaTransport
+
+    class _FakeRes:
+        def __init__(self, stbs):
+            self.stbs = list(stbs)
+            self.reads = 0
+            self.timeout = 2000
+
+        def read_stb(self):
+            return self.stbs.pop(0) if self.stbs else 0
+
+        def read_raw(self):
+            self.reads += 1
+            return b"stale\n"
+
+    tr = PyVisaTransport("USB0::0x0957::0x2B18::MY00000001::INSTR")
+    tr.supports_serial_poll = True
+    # MAV = 0 -> read_raw() вообще не вызывается
+    tr._res = _FakeRes([0x00])
+    tr.discard_input()
+    assert tr._res.reads == 0
+
+    # MAV = 1 один раз, потом 0 -> ровно 1 чтение
+    tr._res = _FakeRes([0x10, 0x00])
+    tr.discard_input()
+    assert tr._res.reads == 1

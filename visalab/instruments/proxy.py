@@ -290,18 +290,23 @@ class InstrumentProxy(QObject):
         return out
 
     def sparam_trace(self, name: str) -> Trace | None:
-        """Последняя комплексная трасса указанного S-параметра (``'S11'``, ``'S41'``...) или ``None``."""
+        """Последняя комплексная трасса указанного S-параметра канала ``stim.channel`` или ``None``."""
         sp = _norm_sparam(name)
+        ch = int(self._values.get("stim.channel") or 1)
+        tr = self._channel_traces.get((ch, sp))
+        if isinstance(tr, Trace):
+            return tr
         tr = self._values.get(f"{sp.lower()}.trace")
-        return tr if isinstance(tr, Trace) else None
+        if isinstance(tr, Trace) and (tr.meta or {}).get("channel") in (None, ch):
+            return tr
+        return None
 
     def sparam_traces(self) -> dict[str, Trace]:
         """Последний снимок комплексных трасс всех активных S-параметров канала ``stim.channel``."""
         out: dict[str, Trace] = {}
-        ch = int(self._values.get("stim.channel") or 1)
         for sp in self.active_sparams():
-            tr = self._channel_traces.get((ch, sp)) or self._values.get(f"{sp.lower()}.trace")
-            if isinstance(tr, Trace):
+            tr = self.sparam_trace(sp)
+            if tr is not None:
                 out[sp] = tr
         return out
 
@@ -444,6 +449,7 @@ class InstrumentProxy(QObject):
         self.state = state
         if state is not ConnectionState.CONNECTED:
             self._values.clear()
+            self._channel_traces.clear()
             self._statuses.clear()
             self._in_flight.clear()
             self._actions_in_flight = 0

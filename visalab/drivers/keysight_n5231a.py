@@ -31,7 +31,7 @@ from ..core.units import parse_number
 from ..profiles import NETWORK_ANALYZER
 from ..transport import TransportError, TransportTimeout
 
-__all__ = ["KeysightPNA", "PNA_MODELS", "PNAModel", "ALL_SPARAMS", "MAX_PORTS"]
+__all__ = ["KeysightPNA", "PNA_MODELS", "DEFAULT_MODEL", "PNAModel", "ALL_SPARAMS", "MAX_PORTS"]
 
 F, I, B, E, S = Kind.FLOAT, Kind.INT, Kind.BOOL, Kind.ENUM, Kind.STR
 
@@ -42,6 +42,8 @@ ALL_SPARAMS: tuple[str, ...] = tuple(
 _SPARAM_RE = re.compile(r"^S(\d)(\d)$")
 _SPARAM_KEY_RE = re.compile(r"^s(\d)(\d)\.(enabled|trace)$")
 _PORT_POW_RE = re.compile(r"^source\.power_p(\d)$")
+#: пороговое значение SCPI-99 для NAN / INF (9.91E+37, ±9.9E+37)
+_SCPI_SENTINEL = 9.9e37
 
 
 @dataclass(frozen=True)
@@ -51,17 +53,21 @@ class PNAModel:
     f_max: float
     max_points: int = 32001
     ports: int = 2
+    p_min: float = -90.0
+    p_max: float = 20.0
 
 
 PNA_MODELS = {
     "N5230C-420": PNAModel("N5230C-420", 300e3, 20e9, ports=4),
     "N5231A": PNAModel("N5231A", 300e3, 13.5e9, ports=2),
     "N5232A": PNAModel("N5232A", 300e3, 20e9, ports=2),
-    "N5222A": PNAModel("N5222A", 10e6, 26.5e9, ports=2),
-    "N5224A": PNAModel("N5224A", 10e6, 43.5e9, ports=4),
-    "N5234A": PNAModel("N5234A", 10e6, 43.5e9, ports=4),
-    "N5242A": PNAModel("N5242A", 10e6, 26.5e9, ports=4),
+    "N5222A": PNAModel("N5222A", 10e6, 26.5e9, max_points=100001, ports=2),
+    "N5224A": PNAModel("N5224A", 10e6, 43.5e9, max_points=100001, ports=4),
+    "N5234A": PNAModel("N5234A", 10e6, 43.5e9, max_points=100001, ports=4),
+    "N5242A": PNAModel("N5242A", 10e6, 26.5e9, max_points=100001, ports=4),
 }
+#: мягкие пределы, когда конкретная модель PNA не выбрана (фактический диапазон проверит сам прибор)
+DEFAULT_MODEL = PNAModel("PNA (модель не задана)", 9e3, 70e9, max_points=100001, ports=4)
 
 FREQ_KEYS = ("freq.start", "freq.stop", "freq.center", "freq.span")
 PORT_POWER_KEYS = tuple(f"source.power_p{p}" for p in range(1, MAX_PORTS + 1))
@@ -76,20 +82,25 @@ STIM_KEYS = (
 )
 #: ключи, запись которых меняет ось X стимула канала
 X_AXIS_KEYS = (*FREQ_KEYS, "freq.cw", "sweep.type", "sweep.points", "sweep.time", "sweep.time_auto",
-               "power.start", "power.stop", "cal.set", "gen.state", "stim.channel")
+               "bw.if", "power.start", "power.stop", "cal.set", "gen.state", "stim.channel")
 #: что режим генератора запоминает и возвращает (в этом порядке)
 GEN_KEYS = ("sweep.type", "freq.start", "freq.stop", "sweep.points", "bw.if", "sweep.time_auto", "sweep.time",
             "avg.state", "avg.count", "cal.state", "source.power", "rf.output")
 
 SWEEP_TYPES = ("LIN", "LOG", "POWER", "CW", "SEGMENT")
 SWEEP_MAP = (("LIN", "LIN"), ("LIN", "LINEAR"), ("LOG", "LOG"), ("LOG", "LOGARITHMIC"),
-             ("POWER", "POW"), ("POWER", "POWER"), ("CW", "CW"), ("SEGMENT", "SEGM"), ("SEGMENT", "SEGMENT"))
+             ("POWER", "POW"), ("POWER", "POWER"), ("CW", "CW"), ("CW", "FIX"), ("CW", "FIXED"),
+             ("SEGMENT", "SEGM"), ("SEGMENT", "SEGMENT"))
 TRIG_SOURCES = ("IMM", "EXT", "MAN")
-TRIG_SOURCE_MAP = (("IMM", "IMM"), ("IMM", "IMMEDIATE"), ("IMM", "INT"), ("IMM", "INTERNAL"),
+#: на реальных Keysight PNA внутренний запуск пишется ТОЛЬКО как ``INT`` (``TRIG:SOUR IMM`` даёт -224)
+TRIG_SOURCE_MAP = (("IMM", "INT"), ("IMM", "INTERNAL"), ("IMM", "IMM"), ("IMM", "IMMEDIATE"),
                    ("EXT", "EXT"), ("EXT", "EXTERNAL"),
                    ("MAN", "MAN"), ("MAN", "MANUAL"))
 TRIG_MODES = ("CHANNEL", "SWEEP", "POINT", "TRACE")
-TRIG_MODE_MAP = (("CHANNEL", "CHAN"), ("SWEEP", "SWE"), ("POINT", "POIN"), ("TRACE", "TRAC"))
+TRIG_MODE_MAP = (("CHANNEL", "CHAN"), ("CHANNEL", "CHANNEL"),
+                 ("SWEEP", "SWE"), ("SWEEP", "SWEEP"), ("SWEEP", "SEGM"), ("SWEEP", "SEGMENT"),
+                 ("POINT", "POIN"), ("POINT", "POINT"),
+                 ("TRACE", "TRAC"), ("TRACE", "TRACE"))
 STATE_EXT = ".csa"
 _STATE_NAME = re.compile(r"[A-Za-z0-9_\-]{1,32}")
 #: бит 4 регистра STATus:OPERation (Measuring / Sweeping: переход 1 -> 0 по NTR = развёртка завершена)
@@ -121,7 +132,8 @@ class KeysightPNA(VISAInstrument):
 
     def __init__(self, transport, model: PNAModel | None = None, parent=None,
                  command_delay_s: float | None = None, read_pause_s: float | None = None):
-        self.model = model or PNA_MODELS["N5230C-420"]
+        self._explicit_model = model
+        self.model = model or DEFAULT_MODEL
         self._ports: int = self.model.ports
         self._binary: bool = True
         self._continuous: bool = True
@@ -138,6 +150,7 @@ class KeysightPNA(VISAInstrument):
         self._ch_sparams: dict[int, set[str]] = {}       # канал -> активные S-параметры для чтения
         self._owned_meas: set[tuple[int, str]] = set()   # измерения, созданные самим драйвером (VL_CH...)
         self._armed_channels: list[int] = [1]
+        self._known_channels: list[int] = [1]
         self._stim_ch: int = 1
         self._gen_port: int = 1
         self._power_offset: float = 0.0
@@ -152,6 +165,14 @@ class KeysightPNA(VISAInstrument):
         return self._ports
 
     @property
+    def _p_min(self) -> float:
+        return float(self.model.p_min)
+
+    @property
+    def _p_max(self) -> float:
+        return float(self.model.p_max)
+
+    @property
     def _active_sparams(self) -> set[str]:
         return self._ch_sparams.setdefault(self._stim_ch, set())
 
@@ -162,9 +183,10 @@ class KeysightPNA(VISAInstrument):
     # ------------------------------------------------------------ описание
     def build_params(self):
         m = self.model
+        p_min, p_max = self._p_min, self._p_max
         st, rs, sw, tg = "Анализ/Стимул", "Анализ/Измерение", "Анализ/Развёртка", "Анализ/Запуск"
         freq = dict(kind=F, unit="Hz", minimum=m.f_min, maximum=m.f_max, tolerance=1e-9,
-                    also_read=FREQ_KEYS)
+                    also_read=(*FREQ_KEYS, "sweep.time", "cal.state"))
         sparam_params = []
         for sp in ALL_SPARAMS:
             lo = sp.lower()
@@ -176,7 +198,7 @@ class KeysightPNA(VISAInstrument):
         port_pow_params = [
             Param(f"source.power_p{p}", f"Мощность порта {p}", F, "dBm", section=st,
                   query=f"SOUR1:POW{p}?", write=f"SOUR1:POW{p} {{value}}",
-                  minimum=self._POWER_RAW_MIN, maximum=self._POWER_RAW_MAX, tolerance=1e-3,
+                  minimum=p_min, maximum=p_max, tolerance=1e-3,
                   also_read=("source.power", *PORT_POWER_KEYS))
             for p in range(1, MAX_PORTS + 1)
         ]
@@ -211,9 +233,9 @@ class KeysightPNA(VISAInstrument):
                   write="SENS1:CORR:INT {value}", also_read=("cal.state",)),
             Param("power.offset", "Поправка мощности", F, "dB", section=st, query="<virtual>",
                   write="<virtual>", minimum=-100.0, maximum=100.0, tolerance=1e-3,
-                  also_read=("source.power",)),
+                  also_read=("source.power", *PORT_POWER_KEYS)),
             Param("power.offset_state", "Калибровка мощности", B, section=st, query="<virtual>",
-                  write="<virtual>", also_read=("source.power",)),
+                  write="<virtual>", also_read=("source.power", *PORT_POWER_KEYS)),
             Param("freq.start", "Старт", section=st, query="SENS1:FREQ:STAR?", write="SENS1:FREQ:STAR {value}",
                   **freq),
             Param("freq.stop", "Стоп", section=st, query="SENS1:FREQ:STOP?", write="SENS1:FREQ:STOP {value}",
@@ -225,26 +247,26 @@ class KeysightPNA(VISAInstrument):
             Param("sweep.type", "Тип развёртки", E, section=sw, query="SENS1:SWE:TYPE?",
                   write="SENS1:SWE:TYPE {value}", choices=SWEEP_TYPES,
                   labels=("Лин.", "Лог.", "Мощность", "CW", "Сегменты"), enum_map=SWEEP_MAP,
-                  also_read=("sweep.time", "freq.cw")),
+                  also_read=("sweep.time", "freq.cw", "cal.state")),
             Param("freq.cw", "Частота CW", section=st, query="SENS1:FREQ:CW?", write="SENS1:FREQ:CW {value}",
                   **{**freq, "also_read": ()}),
             Param("source.power", "Мощность", F, "dBm", section=st, query="SOUR1:POW1?",
-                  write="SOUR1:POW1 {value}", minimum=-190.0, maximum=120.0, tolerance=1e-3,
+                  write="SOUR1:POW1 {value}", minimum=p_min - 100.0, maximum=p_max + 100.0, tolerance=1e-3,
                   also_read=PORT_POWER_KEYS),
             Param("source.power_coupled", "Связать мощность портов", B, section=st,
                   query="SOUR1:POW:COUP?", write="SOUR1:POW:COUP {value}",
                   also_read=("source.power", *PORT_POWER_KEYS)),
             Param("power.start", "Начальная мощность", F, "dBm", section=st,
                   query="SOUR1:POW:STAR?", write="SOUR1:POW:STAR {value}",
-                  minimum=self._POWER_RAW_MIN, maximum=self._POWER_RAW_MAX, tolerance=1e-3),
+                  minimum=p_min, maximum=p_max, tolerance=1e-3),
             Param("power.stop", "Конечная мощность", F, "dBm", section=st,
                   query="SOUR1:POW:STOP?", write="SOUR1:POW:STOP {value}",
-                  minimum=self._POWER_RAW_MIN, maximum=self._POWER_RAW_MAX, tolerance=1e-3),
+                  minimum=p_min, maximum=p_max, tolerance=1e-3),
             Param("rf.output", "Источник вкл.", B, section=st, query="OUTP?", write="OUTP {value}"),
             Param("bw.if", "Полоса ПЧ", F, "Hz", section=sw, query="SENS1:BWID?", write="SENS1:BWID {value}",
                   minimum=1.0, maximum=15e6, tolerance=1e-3, also_read=("sweep.time",)),
             Param("sweep.points", "Точек", I, section=sw, query="SENS1:SWE:POIN?", write="SENS1:SWE:POIN {value}",
-                  minimum=1, maximum=m.max_points, also_read=("sweep.time",)),
+                  minimum=1, maximum=m.max_points, also_read=("sweep.time", "cal.state")),
             Param("sweep.time", "Время развёртки", F, "s", section=sw, query="SENS1:SWE:TIME?",
                   write="SENS1:SWE:TIME {value}", minimum=0.0, maximum=86400.0, tolerance=1e-3,
                   also_read=("sweep.time_auto",)),
@@ -261,7 +283,8 @@ class KeysightPNA(VISAInstrument):
                             ("CURRENT", "CURR"), ("CURRENT", "ACT"), ("CURRENT", "ACTIVE"), ("CURRENT", "CHAN"))),
             Param("trig.mode", "Режим запуска канала", E, section=tg, query="SENS1:SWE:TRIG:MODE?",
                   write="SENS1:SWE:TRIG:MODE {value}", choices=TRIG_MODES,
-                  labels=("Канал", "Развёртка", "Точка", "Трасса"), enum_map=TRIG_MODE_MAP),
+                  labels=("Канал", "Развёртка", "Точка", "Трасса"), enum_map=TRIG_MODE_MAP,
+                  also_read=("trig.scope",)),
             Param("trig.slope", "Фронт внешнего запуска", E, section=tg, query="TRIG:SLOP?",
                   write="TRIG:SLOP {value}", choices=("POS", "NEG"),
                   enum_map=(("POS", "POS"), ("POS", "POSITIVE"), ("NEG", "NEG"), ("NEG", "NEGATIVE"))),
@@ -309,25 +332,61 @@ class KeysightPNA(VISAInstrument):
         try:
             self.read_esr()
             return self.read_error_queue()
+        except TransportTimeout:
+            if not self._try_resync():
+                raise
+            return []
+        except TransportError:
+            raise
         except Exception:  # noqa: BLE001
             return []
+
+    def _ports_from_idn(self) -> int | None:
+        idn_up = (self.idn or "").upper()
+        if not idn_up:
+            return None
+        for key, mdl in sorted(PNA_MODELS.items(), key=lambda kv: len(kv[0]), reverse=True):
+            base = key.split("-")[0]
+            if key in idn_up or base in idn_up:
+                return mdl.ports
+        return None
 
     def _detect_ports(self) -> int:
         old_timeout = self.transport.timeout_ms
         self.transport.timeout_ms = min(old_timeout, 1500)
         try:
-            raw = self.query("SYST:CAP:HARD:PORT:COUN?")
-            n = int(round(parse_number(raw)))
-            if 1 <= n <= MAX_PORTS:
-                return n
-        except TransportTimeout:
-            if not self._try_resync():
-                raise
-            self._drain_probe_errors()
-        except Exception:  # noqa: BLE001
-            self._drain_probe_errors()
+            try:
+                raw = self.query("SYST:CAP:HARD:PORT:COUN?")
+                n = int(round(parse_number(raw)))
+                if 1 <= n <= MAX_PORTS:
+                    return n
+            except TransportTimeout:
+                if not self._try_resync():
+                    raise
+                self._drain_probe_errors()
+            except ValueError:
+                self._drain_probe_errors()
+
+            # Фоллбэк для старых прошивок PNA без SYST:CAP:HARD:PORT:COUN?: каталог портов SOUR:CAT?
+            try:
+                cat_raw = self.query("SOUR:CAT?")
+                port_nums = [int(p) for p in re.findall(r"\bPort\s+(\d+)\b", cat_raw, re.I)
+                             if 1 <= int(p) <= MAX_PORTS]
+                if port_nums:
+                    return max(port_nums)
+            except TransportTimeout:
+                if not self._try_resync():
+                    raise
+                self._drain_probe_errors()
+            except ValueError:
+                self._drain_probe_errors()
         finally:
             self.transport.timeout_ms = old_timeout
+
+        if self._explicit_model is None:
+            by_idn = self._ports_from_idn()
+            if by_idn is not None:
+                return by_idn
         return self.model.ports
 
     def _configure_data_format(self) -> None:
@@ -341,24 +400,68 @@ class KeysightPNA(VISAInstrument):
                 self._binary = False
                 self.write("FORM:DATA ASCII,0")
                 self._drain_probe_errors()
-        except Exception:  # noqa: BLE001
+        except TransportTimeout:
+            if not self._try_resync():
+                raise
             self._binary = False
-            try:
-                self.write("FORM:DATA ASCII,0")
-            except Exception:  # noqa: BLE001
-                pass
+            self.write("FORM:DATA ASCII,0")
+            self._drain_probe_errors()
+
+    @staticmethod
+    def _sanitize_floats(values: Iterable[float]) -> list[float]:
+        out: list[float] = []
+        for v in values:
+            fv = float(v)
+            out.append(math.nan if (not math.isfinite(fv) or abs(fv) >= _SCPI_SENTINEL) else fv)
+        return out
+
+    @classmethod
+    def _parse_ascii_floats(cls, raw: str) -> list[float]:
+        vals: list[float] = []
+        for tok in raw.split(","):
+            s = tok.strip()
+            if not s:
+                continue
+            up = s.upper()
+            if up in ("NAN", "+NAN", "-NAN", "INF", "+INF", "-INF", "INFINITY", "+INFINITY", "-INFINITY"):
+                vals.append(math.nan)
+                continue
+            fv = parse_number(s)
+            vals.append(math.nan if (not math.isfinite(fv) or abs(fv) >= _SCPI_SENTINEL) else fv)
+        return vals
 
     def _query_data_block(self, command: str) -> list[float]:
-        """Запросить массив чисел (SDATA / X / SNP) в двоичном REAL,64 или ASCII."""
+        """Запросить массив чисел (SDATA / X / SNP) в двоичном REAL,64 или ASCII.
+
+        Если инженер нажал Preset или вызвал .sta с передней панели PNA, прибор сбрасывает
+        ``FORM:DATA`` обратно в ``ASCII,0``: обнаруживаем это без обрыва связи, восстанавливаем
+        двоичный формат и повторяем чтение.
+        """
         if self._binary:
-            return self.query_binary_floats(command, datatype="d", big_endian=True)
-        raw = self.query(command)
-        return [parse_number(t) for t in raw.split(",") if t.strip()]
+            try:
+                return self._sanitize_floats(
+                    self.query_binary_floats(command, datatype="d", big_endian=True)
+                )
+            except TransportTimeout:
+                raise
+            except TransportError:
+                self.transport.discard_input(wait_ms=50)
+                fmt = self.query("FORM:DATA?").strip().upper()
+                if fmt.startswith("ASC"):
+                    self._configure_data_format()
+                    self._setup_oper_sync()
+                    self._x_cache.clear()
+                    if self._binary:
+                        return self._sanitize_floats(
+                            self.query_binary_floats(command, datatype="d", big_endian=True)
+                        )
+                    return self._parse_ascii_floats(self.query(command))
+                raise
+        return self._parse_ascii_floats(self.query(command))
 
     def on_connected(self) -> None:
         self._armed = False
         self._cal = None
-        self._stim_ch = 1
         self._gen_port = 1
         self._gen = None
         self._sweep = {}
@@ -368,24 +471,40 @@ class KeysightPNA(VISAInstrument):
         self._ports = self._detect_ports()
         self._configure_data_format()
 
-        cat = self._catalog(1)
-        valid_in_cat = [sp for sp in cat.values() if self._is_valid_sparam(sp)]
+        chs = self._channels()
+        first_ch = chs[0]
+        self._stim_ch = first_ch
+        self._armed_channels = [first_ch]
+
+        # распознать измерения VL_CH*, оставшиеся от прошлого сеанса, чтобы уметь их освобождать
+        first_cat: dict[str, str] = {}
+        for ch in chs:
+            cat = self._catalog(ch)
+            if ch == first_ch:
+                first_cat = cat
+            for mname in cat:
+                if mname.startswith(f"VL_CH{ch}_"):
+                    self._owned_meas.add((ch, mname))
+
+        valid_in_cat = [sp for sp in first_cat.values() if self._is_valid_sparam(sp)]
         if not valid_in_cat:
-            self._ensure_sparam_meas(1, "S11")
-            self._ch_sparams = {1: {"S11"}}
+            self._ensure_sparam_meas(first_ch, "S11")
+            self._ch_sparams = {first_ch: {"S11"}}
         else:
-            # по умолчанию включаем первый существующий S-параметр канала 1 (не удаляя чужие измерения)
-            self._ch_sparams = {1: {valid_in_cat[0]}}
+            # по умолчанию включаем первый существующий S-параметр активного канала (не удаляя чужие измерения)
+            self._ch_sparams = {first_ch: {valid_in_cat[0]}}
 
         self._oper_supported = True
+        self._oper_seen = False
         self._setup_oper_sync()
         self._continuous = True
         self._ensure_continuous()
-        self._oper_seen = False
         self._last_cont_read = time.monotonic()
 
     def on_disconnecting(self) -> None:
-        self._cal = None
+        if self._cal is not None:
+            self._abort_cal_hw()
+            self._cal = None
         if self._armed and not self._continuous:
             self._abort()
         if self._gen is not None:
@@ -397,12 +516,14 @@ class KeysightPNA(VISAInstrument):
 
     def on_closed(self) -> None:
         self._armed = False
+        self._oper_seen = False
         self._cal = None
         self._gen = None
         self._sweep = {}
         self._x_cache = {}
         self._ch_sparams = {}
         self._owned_meas = set()
+        self._known_channels = [1]
         self._power_offset = 0.0
         self._power_offset_state = False
 
@@ -428,12 +549,14 @@ class KeysightPNA(VISAInstrument):
         raw = self.query(f"CALC{channel}:PAR:CAT:EXT?").strip().strip('"').strip()
         if not raw or raw.upper().startswith("NO CATALOG"):
             return {}
-        items = [t.strip() for t in raw.split(",")]
+        items = [t.strip().strip('"').strip("'") for t in raw.split(",")]
         return dict(zip(items[0::2], (s.upper() for s in items[1::2])))
 
     def _channels(self) -> list[int]:
         raw = self.query("SYST:CHAN:CAT?")
-        return sorted({int(t) for t in re.findall(r"\d+", raw)}) or [1]
+        chs = sorted({int(t) for t in re.findall(r"\d+", raw)}) or [1]
+        self._known_channels = chs
+        return chs
 
     def _active_channels(self) -> list[int]:
         if self._gen is not None:
@@ -482,9 +605,12 @@ class KeysightPNA(VISAInstrument):
         cat = self._catalog(channel) if cat is None else cat
         owned_name = f"VL_CH{channel}_{sparam}"
         if cat.get(owned_name) == sparam:
+            self._owned_meas.add((channel, owned_name))
             return owned_name
         for name, sp in cat.items():
             if sp == sparam:
+                if name.startswith(f"VL_CH{channel}_"):
+                    self._owned_meas.add((channel, name))
                 return name
         name = owned_name
         k = 1
@@ -496,25 +622,28 @@ class KeysightPNA(VISAInstrument):
         self._owned_meas.add((channel, name))
         return name
 
-    def _feed_measurement(self, channel: int, name: str) -> None:
-        """Привязать измерение к окну прибора (без чтения/изменения шкал, маркеров и формата),
-        чтобы прошивка PNA включала его в развёртку канала."""
-        win = channel
+    def _try_feed_window(self, win: int, name: str) -> bool:
         try:
             if self.query(f"DISP:WIND{win}:STAT?").strip().upper() not in ("1", "ON"):
                 self.write(f"DISP:WIND{win}:STAT ON")
             used = [int(t) for t in re.findall(r"\d+", self.query(f"DISP:WIND{win}:CAT?"))]
             tnum = max(used, default=0) + 1
             self.write(f"DISP:WIND{win}:TRAC{tnum}:FEED '{name}'")
-        except Exception:  # noqa: BLE001 - если окно channel недоступно, пробуем окно 1
+            return not self._drain_probe_errors()
+        except TransportTimeout:
+            if not self._try_resync():
+                raise
             self._drain_probe_errors()
-            try:
-                if self.query("DISP:WIND1:STAT?").strip().upper() not in ("1", "ON"):
-                    self.write("DISP:WIND1:STAT ON")
-                used = [int(t) for t in re.findall(r"\d+", self.query("DISP:WIND1:CAT?"))]
-                self.write(f"DISP:WIND1:TRAC{max(used, default=0) + 1}:FEED '{name}'")
-            except Exception:  # noqa: BLE001
-                self._drain_probe_errors()
+            return False
+        except ValueError:
+            self._drain_probe_errors()
+            return False
+
+    def _feed_measurement(self, channel: int, name: str) -> None:
+        """Привязать измерение к окну прибора (без чтения/изменения шкал, маркеров и формата),
+        чтобы прошивка PNA включала его в развёртку канала."""
+        if not self._try_feed_window(channel, name) and channel != 1:
+            self._try_feed_window(1, name)
 
     def _release_sparam_meas(self, channel: int, sparam: str) -> None:
         """Удалить созданное драйвером измерение выключенного S-параметра (если на канале остаётся
@@ -547,6 +676,27 @@ class KeysightPNA(VISAInstrument):
         if self._values.get("s.all_active") != all_str:
             self._publish("s.all_active", all_str)
 
+    def _prune_inactive_traces(self) -> None:
+        active_any = {sp for sps in self._ch_sparams.values() for sp in sps}
+        stim_sps = self._ch_sparams.get(self._stim_ch, set())
+        for sp in ALL_SPARAMS:
+            key = f"{sp.lower()}.trace"
+            cur = self._values.get(key)
+            cur_ch = (cur.meta or {}).get("channel") if isinstance(cur, Trace) else None
+            drop = (
+                sp not in active_any
+                or (cur_ch == self._stim_ch and sp not in stim_sps)
+                or (cur_ch is not None and sp not in self._ch_sparams.get(int(cur_ch), set()))
+            )
+            if drop and (self._sweep.get(key) is not None or cur is not None):
+                self._sweep[key] = None
+                self._publish(key, None)
+        if not self._all_active_pairs():
+            self._sweep["trace"] = None
+            self._sweep["meas.count"] = 0
+            self._publish("trace", None)
+            self._publish("meas.count", 0)
+
     def _set_active_sparams(self, sparams: Iterable[str], channel: int | None = None) -> list[str]:
         c = self._stim_ch if channel is None else int(channel)
         wanted = [self._check_sparam(sp) for sp in _canonical_sparams(sparams)]
@@ -565,17 +715,8 @@ class KeysightPNA(VISAInstrument):
             self._ch_sparams.pop(c, None)
         for sp in removed:
             self._release_sparam_meas(c, sp)
-            if c == self._stim_ch:
-                key = f"{sp.lower()}.trace"
-                if self._sweep.get(key) is not None or self._values.get(key) is not None:
-                    self._sweep[key] = None
-                    self._publish(key, None)
         self._publish_sparam_state()
-        if not self._all_active_pairs():
-            self._sweep["trace"] = None
-            self._sweep["meas.count"] = 0
-            self._publish("trace", None)
-            self._publish("meas.count", 0)
+        self._prune_inactive_traces()
         return wanted
 
     def _set_all_active_sparams(self, pairs: Iterable[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -602,20 +743,11 @@ class KeysightPNA(VISAInstrument):
                 self._ch_sparams.pop(c, None)
             for sp in removed:
                 self._release_sparam_meas(c, sp)
-                if c == self._stim_ch:
-                    key = f"{sp.lower()}.trace"
-                    if self._sweep.get(key) is not None or self._values.get(key) is not None:
-                        self._sweep[key] = None
-                        self._publish(key, None)
         ch_str = ",".join(str(x) for x in self._channels())
         if self._values.get("channels.list") != ch_str:
             self._publish("channels.list", ch_str)
         self._publish_sparam_state()
-        if not self._all_active_pairs():
-            self._sweep["trace"] = None
-            self._sweep["meas.count"] = 0
-            self._publish("trace", None)
-            self._publish("meas.count", 0)
+        self._prune_inactive_traces()
         return self._all_active_pairs()
 
     # ------------------------------------------------------------ валидация и запись
@@ -623,11 +755,12 @@ class KeysightPNA(VISAInstrument):
         val = super().validate_param(spec, value)
         if spec.key == "source.power":
             off = self._active_power_offset()
-            lo, hi = self._POWER_RAW_MIN - off, self._POWER_RAW_MAX - off
+            p_min, p_max = self._p_min, self._p_max
+            lo, hi = p_min - off, p_max - off
             if val < lo - 1e-9:
-                raise ValueError(f"{spec.key}: минимум {lo:g} dBm (прибор {self._POWER_RAW_MIN:g} dBm, поправка {off:+.2f} dB)")
+                raise ValueError(f"{spec.key}: минимум {lo:g} dBm (прибор {p_min:g} dBm, поправка {off:+.2f} dB)")
             if val > hi + 1e-9:
-                raise ValueError(f"{spec.key}: максимум {hi:g} dBm (прибор {self._POWER_RAW_MAX:g} dBm, поправка {off:+.2f} dB)")
+                raise ValueError(f"{spec.key}: максимум {hi:g} dBm (прибор {p_max:g} dBm, поправка {off:+.2f} dB)")
         elif spec.key == "gen.port":
             if int(val) > self._ports:
                 raise ValueError(f"gen.port: прибор имеет {self._ports} порта (получено {val})")
@@ -650,18 +783,21 @@ class KeysightPNA(VISAInstrument):
 
     def write_param(self, spec: Param, value: Any) -> None:
         key = spec.key
+        if self._cal is not None and self._cal["busy"] is not None:
+            raise ValueError(f"калибровка: идёт измерение шага {self._cal['busy']}")
         if key == "meas.continuous":
             on = bool(value)
             self._continuous = on
-            if on:
-                if self._is_triggered():
-                    self._start_sweep()
+            if self._cal is None:
+                if on:
+                    if self._is_triggered():
+                        self._start_sweep()
+                    else:
+                        self._ensure_continuous()
+                        self._clear_oper_events()
+                    self._last_cont_read = time.monotonic()
                 else:
-                    self._ensure_continuous()
-                    self._clear_oper_events()
-                self._last_cont_read = time.monotonic()
-            else:
-                self._abort()
+                    self._abort()
             self._sync_poll_timer()
             return
         if key == "gen.state":
@@ -694,7 +830,7 @@ class KeysightPNA(VISAInstrument):
             new_off = self._active_power_offset()
             cur = self._values.get("source.power")
             if self._power_offset_state and abs(new_off - old_off) > 1e-6 and isinstance(cur, (int, float)):
-                raw = max(self._POWER_RAW_MIN, min(self._POWER_RAW_MAX, float(cur) + new_off))
+                raw = max(self._p_min, min(self._p_max, float(cur) + new_off))
                 pspec = self._stim_spec(self._params["source.power"])
                 was_armed = self._armed
                 if not self._continuous:
@@ -708,11 +844,17 @@ class KeysightPNA(VISAInstrument):
             c = int(value)
             if self._gen is not None and c != self._gen[0]:
                 raise ValueError(f"режим генератора на канале {self._gen[0]}: сначала выключите CW")
-            if c not in self._channels():
-                raise ValueError(f"нет канала {c} (каналы: {self._channels()})")
+            if self._cal is not None and c != self._cal["channel"]:
+                raise ValueError(f"идёт калибровка канала {self._cal['channel']}: завершите или прервите её")
+            existing = self._channels()
+            if c not in existing:
+                raise ValueError(f"нет канала {c} (каналы: {existing})")
             self._stim_ch = c
             self._x_cache.pop(c, None)
             return
+
+        if self._cal is not None and key != "rf.output":
+            raise ValueError("идёт калибровка: завершите или прервите её перед сменой настроек")
 
         # управление активными S-параметрами (s.active, s.all_active и s{r}{c}.enabled)
         m_sp = _SPARAM_KEY_RE.match(key)
@@ -764,15 +906,16 @@ class KeysightPNA(VISAInstrument):
 
     def _resume_after_write(self, was_armed: bool, *, immediate_read: bool = False,
                             triggered_override: bool | None = None) -> None:
+        if self._cal is not None:
+            return
         if self._continuous:
-            if self._cal is None:
-                triggered = self._is_triggered() if triggered_override is None else triggered_override
-                if triggered:
-                    self._start_sweep()
-                else:
-                    self._ensure_continuous()
-                    self._clear_oper_events()
-                self._last_cont_read = 0.0 if immediate_read else time.monotonic()
+            triggered = self._is_triggered() if triggered_override is None else triggered_override
+            if triggered:
+                self._start_sweep()
+            else:
+                self._ensure_continuous()
+                self._clear_oper_events()
+            self._last_cont_read = 0.0 if immediate_read else time.monotonic()
         elif was_armed:
             self._start_sweep()
 
@@ -786,8 +929,6 @@ class KeysightPNA(VISAInstrument):
                     if not self._opc_pending:
                         self._start_sweep()
                 else:
-                    self._opc_pending = False
-                    self.opc_latched = False
                     self._ensure_continuous()
             self._sync_poll_timer()
 
@@ -844,17 +985,18 @@ class KeysightPNA(VISAInstrument):
         try:
             self._read_trace()
         except TransportTimeout:
-            self._try_resync()
+            if not self._try_resync():
+                raise
             self._drain_probe_errors()
-        except Exception:  # noqa: BLE001
-            pass
+        except ValueError:
+            self._drain_probe_errors()
 
     def _sync_all(self) -> None:
         self._x_cache.clear()
         self._read_keys(list(self._params))
         if self._cal is None and not self._is_triggered() and self._all_active_pairs():
             self._safe_read_trace()
-        if self._continuous:
+        if self._continuous and self._cal is None:
             if self._is_triggered():
                 self._start_sweep()
             else:
@@ -875,8 +1017,17 @@ class KeysightPNA(VISAInstrument):
         try:
             self.write("STAT:OPER:PTR 0")
             self.write(f"STAT:OPER:NTR {OPER_SWEEP_BIT}")
+            errors = self._drain_probe_errors()
+            if errors:
+                self._oper_supported = False
+                return
             self._clear_oper_events()
-        except Exception:  # noqa: BLE001
+        except TransportTimeout:
+            if not self._try_resync():
+                raise
+            self._drain_probe_errors()
+            self._oper_supported = False
+        except ValueError:
             self._oper_supported = False
 
     def _clear_oper_events(self) -> None:
@@ -885,16 +1036,38 @@ class KeysightPNA(VISAInstrument):
         try:
             self.query("STAT:OPER:EVEN?")
         except TransportTimeout:
-            self._try_resync()
+            if not self._try_resync():
+                raise
             self._drain_probe_errors()
             self._oper_supported = False
-        except Exception:  # noqa: BLE001
+        except ValueError:
             self._oper_supported = False
+
+    def _hold_unused_channels(self, active: Iterable[int]) -> None:
+        active_set = set(active)
+        candidates = (set(self._armed_channels) | set(self._known_channels)) - active_set
+        if not candidates:
+            return
+        existing = set(self._known_channels)
+        for c in sorted(candidates):
+            if c not in existing:
+                continue
+            try:
+                mode = self.query(f"SENS{c}:SWE:MODE?").strip().upper()
+                if mode != "HOLD":
+                    self.write(f"SENS{c}:SWE:MODE HOLD")
+            except TransportTimeout:
+                if not self._try_resync():
+                    raise
+                self._drain_probe_errors()
 
     def _ensure_continuous(self) -> None:
         if self._cal is not None:
             return
+        self._opc_pending = False
+        self.opc_latched = False
         channels = self._active_channels()
+        self._hold_unused_channels(channels)
         self._armed_channels = channels
         for c in channels:
             mode = self.query(f"SENS{c}:SWE:MODE?").strip().upper()
@@ -905,7 +1078,9 @@ class KeysightPNA(VISAInstrument):
     def _start_sweep(self) -> None:
         if self._cal is not None:
             return
-        self._armed_channels = self._active_channels()
+        channels = self._active_channels()
+        self._hold_unused_channels(channels)
+        self._armed_channels = channels
         use_group = (
             not self._continuous
             and self._values.get("avg.state") is True
@@ -915,6 +1090,7 @@ class KeysightPNA(VISAInstrument):
         cmds: list[str] = []
         for c in self._armed_channels:
             if use_group:
+                self.write(f"SENS{c}:AVER:CLE")
                 self.write(f"SENS{c}:SWE:GRO:COUN {int(self._values['avg.count'])}")
                 cmds.append(f"SENS{c}:SWE:MODE GRO")
             else:
@@ -927,8 +1103,9 @@ class KeysightPNA(VISAInstrument):
             for c in self._armed_channels:
                 self.write(f"SENS{c}:SWE:MODE HOLD")
             self._set_armed(False)
-        self._opc_pending = False
-        self.opc_latched = False
+        if self._cal is None:
+            self._opc_pending = False
+            self.opc_latched = False
 
     def _stim_spec(self, spec: Param, channel: int | None = None) -> Param:
         c = self._stim_ch if channel is None else channel
@@ -945,6 +1122,8 @@ class KeysightPNA(VISAInstrument):
 
     # ------------------------------------------------------- режим генератора (1..4 порта)
     def _set_gen(self, on: bool) -> None:
+        if self._cal is not None:
+            raise ValueError("идёт калибровка: сначала завершите или прервите её")
         if on == (self._gen is not None):
             return
         was_armed = self._armed
@@ -971,7 +1150,7 @@ class KeysightPNA(VISAInstrument):
                         if ch != c and mode != "HOLD":
                             self.write(f"SENS{ch}:SWE:MODE HOLD")
                     if extra["trig_source"] != "IMM":
-                        self.write("TRIG:SOUR IMM")
+                        self.write("TRIG:SOUR INT")
                     if snap.get("cal.state"):
                         self.write(f"SENS{c}:CORR:STAT 0")
                     self.write(f"SENS{c}:SWE:TYPE CW")
@@ -992,12 +1171,7 @@ class KeysightPNA(VISAInstrument):
                 self._gen_restore(*gen)
         finally:
             self._x_cache.pop(self._stim_ch, None)
-            if self._continuous:
-                self._ensure_continuous()
-                self._clear_oper_events()
-                self._last_cont_read = time.monotonic()
-            elif was_armed:
-                self._start_sweep()
+            self._resume_after_write(was_armed)
 
     def _gen_restore(self, channel: int, snap: dict[str, Any], modes: dict[int, str],
                      extra: dict[str, Any] | None = None) -> None:
@@ -1073,23 +1247,35 @@ class KeysightPNA(VISAInstrument):
                 continue
             try:
                 vals = self._query_data_block(cmd)
-                if vals and (expected_len is None or len(vals) == expected_len):
+                if (
+                    vals
+                    and (expected_len is None or len(vals) == expected_len)
+                    and all(math.isfinite(v) for v in vals)
+                ):
                     xs = vals
                     self._x_query_mode = mode
                     break
+                errors = self._drain_probe_errors()
+                if any(-199 <= code <= -100 for code, _ in errors):
+                    self._x_query_mode = "calc" if mode == "sens" else "computed"
             except TransportTimeout:
                 if not self._try_resync():
                     raise
                 self._drain_probe_errors()
                 self._x_query_mode = "calc" if mode == "sens" else "computed"
-            except (TransportError, ValueError):
+            except ValueError:
                 self._drain_probe_errors()
                 self._x_query_mode = "calc" if mode == "sens" else "computed"
         if xs is None:
-            n = expected_len or int(self._values.get("sweep.points") or self.query_int(f"SENS{channel}:SWE:POIN?"))
+            cached_pts = self._values.get("sweep.points") if channel == self._stim_ch else None
+            n = expected_len or int(cached_pts or self.query_int(f"SENS{channel}:SWE:POIN?"))
             if typ == "CW":
                 swt = self.query_float(f"SENS{channel}:SWE:TIME?")
                 xs = [swt * i / (n - 1) if n > 1 else 0.0 for i in range(n)]
+            elif typ == "POWER":
+                a = self.query_float(f"SOUR{channel}:POW:STAR?")
+                b = self.query_float(f"SOUR{channel}:POW:STOP?")
+                xs = [a + (b - a) * i / (n - 1) if n > 1 else a for i in range(n)]
             else:
                 a = self.query_float(f"SENS{channel}:FREQ:STAR?")
                 b = self.query_float(f"SENS{channel}:FREQ:STOP?")
@@ -1191,6 +1377,8 @@ class KeysightPNA(VISAInstrument):
         return self._is_triggered() or not self._continuous
 
     def after_poll_timeout(self) -> None:
+        if self._cal is not None:
+            return
         if self._continuous:
             if self._is_triggered():
                 self._start_sweep()
@@ -1218,8 +1406,11 @@ class KeysightPNA(VISAInstrument):
                 if self.opc_done("развёртка"):
                     self._set_armed(False)
                     self._last_cont_read = time.monotonic()
-                    self._read_trace()
-                    if self._continuous and self._state is ConnectionState.CONNECTED:
+                    try:
+                        self._read_trace()
+                    except ValueError:
+                        self._drain_probe_errors()
+                    if self._continuous and self._state is ConnectionState.CONNECTED and not self._stopping:
                         self._start_sweep()
                 return
             if self._oper_supported:
@@ -1239,8 +1430,13 @@ class KeysightPNA(VISAInstrument):
                     self._last_cont_read = time.monotonic()
                     self._read_trace()
                     return
-            fallback_s = self._cont_fallback_s()
-            if time.monotonic() - self._last_cont_read >= fallback_s:
+            if self._oper_supported and self._oper_seen:
+                swt = float(self._values.get("sweep.time") or 0.1)
+                n_ch = max(1, len(self._active_channels()))
+                fallback_s = max(2.5 * swt * n_ch, 2.5, self.read_pause_s)
+            else:
+                fallback_s = self._cont_fallback_s()
+            if self._last_cont_read == 0.0 or time.monotonic() - self._last_cont_read >= fallback_s:
                 self._last_cont_read = time.monotonic()
                 self._read_trace()
             return
@@ -1250,6 +1446,8 @@ class KeysightPNA(VISAInstrument):
 
     def run_custom_action(self, name: str, args: tuple) -> Any:
         if name == "single":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
             self._abort()
             self._continuous = False
             self._publish("meas.continuous", False)
@@ -1257,17 +1455,29 @@ class KeysightPNA(VISAInstrument):
             self._sync_poll_timer()
             return None
         if name == "abort":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
             self._continuous = False
             self._publish("meas.continuous", False)
             self._abort()
-            for c in self._active_channels():
+            for c in sorted(set(self._active_channels()) | set(self._known_channels)):
                 self.write(f"SENS{c}:SWE:MODE HOLD")
             self._sync_poll_timer()
             return None
         if name == "trigger":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
+            if not self._is_triggered():
+                if not self._armed and not self._continuous:
+                    self._start_sweep()
+                    self._sync_poll_timer()
+                elif self._continuous:
+                    self._ensure_continuous()
+                return None
             if not self._armed and not self._continuous:
                 self._start_sweep()
-            elif self._continuous and self._is_triggered() and not self._opc_pending:
+                self._sync_poll_timer()
+            elif self._continuous and not self._opc_pending:
                 self._start_sweep()
             scope = self._values.get("trig.scope")
             channels = self._active_channels()
@@ -1281,6 +1491,8 @@ class KeysightPNA(VISAInstrument):
                 self._publish("channels.list", ch_str)
             return chs
         if name == "chan_create":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
             if self._gen is not None:
                 raise ValueError("режим генератора: сначала выключите CW")
             existing = self._channels()
@@ -1305,6 +1517,8 @@ class KeysightPNA(VISAInstrument):
             finally:
                 self._resume_after_write(was_armed)
         if name == "chan_delete":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
             existing = self._channels()
             ch = int(args[0]) if args and args[0] is not None else self._stim_ch
             if self._gen is not None and self._gen[0] == ch:
@@ -1320,8 +1534,20 @@ class KeysightPNA(VISAInstrument):
                 for mname in list(self._catalog(ch)):
                     self.write(f"CALC{ch}:PAR:DEL '{mname}'")
                     self._owned_meas.discard((ch, mname))
+                if ch != 1:
+                    try:
+                        if not re.findall(r"\d+", self.query(f"DISP:WIND{ch}:CAT?")):
+                            self.write(f"DISP:WIND{ch}:STAT OFF")
+                        self._drain_probe_errors()
+                    except TransportTimeout:
+                        if not self._try_resync():
+                            raise
+                        self._drain_probe_errors()
+                    except ValueError:
+                        self._drain_probe_errors()
                 self._ch_sparams.pop(ch, None)
                 self._x_cache.pop(ch, None)
+                self._armed_channels = [c for c in self._armed_channels if c != ch]
                 chs = self._channels()
                 if self._stim_ch not in chs:
                     self._stim_ch = chs[0]
@@ -1329,11 +1555,14 @@ class KeysightPNA(VISAInstrument):
                     self._read_keys(STIM_KEYS)
                 self._publish("channels.list", ",".join(str(c) for c in chs))
                 self._publish_sparam_state()
+                self._prune_inactive_traces()
                 self._check_errors(context=name)
                 return chs
             finally:
                 self._resume_after_write(was_armed)
         if name in ("sparam_set", "sparam_all", "sparam_none"):
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
             was_armed = self._armed
             if not self._continuous:
                 self._abort()
@@ -1361,6 +1590,8 @@ class KeysightPNA(VISAInstrument):
         if name.startswith("cal_") and name != "cal_delete":
             return self._cal_action(name, args)
         if name == "cal_delete":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
             cset = str(args[0]) if args else ""
             if cset not in self._cal_list():
                 raise ValueError(f"нет cal set {cset!r}")
@@ -1378,9 +1609,19 @@ class KeysightPNA(VISAInstrument):
         if name in ("state_save", "state_recall", "state_delete"):
             return self._state_file_action(name, args)
         if name == "reset":
+            if self._cal is not None:
+                self._abort_cal_hw()
+                self._cal = None
+                self._publish("cal.busy", False)
             self._abort()
-            self.write("*RST")
-            self.query("*OPC?")
+            self._gen = None
+            old_timeout = self.transport.timeout_ms
+            self.transport.timeout_ms = max(old_timeout, 30000)
+            try:
+                self.write("*RST")
+                self.query("*OPC?")
+            finally:
+                self.transport.timeout_ms = old_timeout
             self.on_connected()
             self._sync_all()
             return None
@@ -1398,8 +1639,13 @@ class KeysightPNA(VISAInstrument):
         else:
             if name not in self._cal_list():
                 raise ValueError(f"нет cal set {name!r} в памяти анализатора")
-            self.write(f'SENS{c}:CORR:CSET:ACT "{name}",{1 if self._cal_stim else 0}')
-            self.query("*OPC?")
+            old_timeout = self.transport.timeout_ms
+            self.transport.timeout_ms = max(old_timeout, 30000)
+            try:
+                self.write(f'SENS{c}:CORR:CSET:ACT "{name}",{1 if self._cal_stim else 0}')
+                self.query("*OPC?")
+            finally:
+                self.transport.timeout_ms = old_timeout
         self._x_cache.pop(c, None)
 
     # ------------------------------------------------- S-параметры канала (Touchstone 1..4 порта)
@@ -1409,32 +1655,63 @@ class KeysightPNA(VISAInstrument):
             raise ValueError(f"порты 1..{self._ports}, получено {ports!r}")
         if self._cal is not None:
             raise ValueError("идёт калибровка")
+        if self._gen is not None:
+            raise ValueError("режим генератора: сначала выключите CW перед чтением Touchstone")
+        c = self._stim_ch
+        typ, _xu, _uni = self._sweep_type_and_unit(c)
+        if typ in ("CW", "POWER"):
+            raise ValueError(f"Touchstone требует частотную развёртку (сейчас {typ})")
         if len(plist) == 2:
             p1, p2 = plist
             names = [f"S{p1}{p1}", f"S{p2}{p1}", f"S{p1}{p2}", f"S{p2}{p2}"]
         else:
-            names = [f"S{r}{c}" for r in plist for c in plist]
-        c = self._stim_ch
+            names = [f"S{r}{col}" for r in plist for col in plist]
         was_armed = self._armed
         self._abort()
         old_timeout = self.transport.timeout_ms
         swt = float(self._values.get("sweep.time") or 0.1)
-        self.transport.timeout_ms = max(old_timeout, int(swt * len(plist) * 1000) + 10000)
+        use_avg = (
+            self._values.get("avg.state") is True
+            and isinstance(self._values.get("avg.count"), int)
+            and int(self._values["avg.count"]) > 1
+        )
+        avg_n = int(self._values["avg.count"]) if use_avg else 1
+        self.transport.timeout_ms = max(old_timeout, int(swt * len(plist) * avg_n * 1000) + 10000)
+        temp_sps: list[str] = []
+        active_set = set(self._ch_sparams.get(c, set()))
         try:
+            cat = self._catalog(c)
+            first_meas: str | None = None
+            for sp in names:
+                existed = any(s == sp for s in cat.values())
+                mname = self._ensure_sparam_meas(c, sp, cat)
+                cat[mname] = sp
+                if first_meas is None:
+                    first_meas = mname
+                if not existed and sp not in active_set:
+                    temp_sps.append(sp)
+            if first_meas is not None:
+                self.write(f"CALC{c}:PAR:SEL '{first_meas}'")
             self.write("MMEM:STOR:TRAC:FORM:SNP RI")
-            if self.query("TRIG:SOUR?").strip().upper().startswith("IMM"):
-                self.write(f"SENS{c}:SWE:MODE SING")
+            trig_src = self._params["trig.source"].from_scpi(self.query("TRIG:SOUR?"))
+            if trig_src == "IMM":
+                if use_avg:
+                    self.write(f"SENS{c}:AVER:CLE")
+                    self.write(f"SENS{c}:SWE:GRO:COUN {avg_n}")
+                    self.write(f"SENS{c}:SWE:MODE GRO")
+                else:
+                    self.write(f"SENS{c}:SWE:MODE SING")
                 self.query("*OPC?")
             vals = self._query_data_block(f'CALC{c}:DATA:SNP:PORT? "{",".join(map(str, plist))}"')
             self._check_errors(context="snp_read")
         finally:
+            for sp in temp_sps:
+                try:
+                    self._release_sparam_meas(c, sp)
+                except Exception:  # noqa: BLE001
+                    pass
             self.transport.timeout_ms = old_timeout
-            if self._continuous:
-                self._ensure_continuous()
-                self._clear_oper_events()
-                self._last_cont_read = time.monotonic()
-            elif was_armed:
-                self._start_sweep()
+            self._resume_after_write(was_armed)
         n, rest = divmod(len(vals), 1 + 2 * len(names))
         if rest or not n:
             raise ValueError(f"SNP: {len(vals)} чисел не делятся на {1 + 2 * len(names)} столбцов")
@@ -1456,7 +1733,37 @@ class KeysightPNA(VISAInstrument):
     # ------------------------------------------------- калибровка (guided и THRU, 1..4 порта)
     @staticmethod
     def _names(reply: str) -> list[str]:
-        return [e.strip() for e in re.split(r'[",]', reply) if e.strip()]
+        return [
+            e.strip()
+            for e in re.split(r'[",]', reply)
+            if e.strip() and not e.strip().upper().startswith("NO CATALOG")
+        ]
+
+    def _abort_cal_hw(self) -> None:
+        if self._cal is None:
+            return
+        cal = self._cal
+        c = cal["channel"]
+        if cal["busy"] is not None:
+            try:
+                self.write("ABOR")
+                self.write(f"SENS{c}:SWE:MODE HOLD")
+            except Exception:  # noqa: BLE001
+                pass
+            self._opc_pending = False
+            self.opc_latched = False
+        if cal.get("kind") == "guided":
+            try:
+                self.write(f"SENS{c}:CORR:COLL:GUID:ABOR")
+                self._drain_probe_errors()
+            except Exception:  # noqa: BLE001
+                pass
+        tsp = cal.get("temp_sparam")
+        if tsp and tsp not in self._ch_sparams.get(c, set()):
+            try:
+                self._release_sparam_meas(c, tsp)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _cal_action(self, name: str, args: tuple) -> Any:
         c = self._cal["channel"] if self._cal is not None else self._stim_ch
@@ -1480,9 +1787,15 @@ class KeysightPNA(VISAInstrument):
                 if conn and not kit:
                     raise ValueError(f"калибровка: нет набора для порта {p}")
             was_armed = self._armed
+            if self._cal is not None:
+                self._abort_cal_hw()
+                self._cal = None
+                self._publish("cal.busy", False)
             self._abort()
             c = self._stim_ch
             guid = f"SENS{c}:CORR:COLL:GUID"
+            old_timeout = self.transport.timeout_ms
+            self.transport.timeout_ms = max(old_timeout, 20000)
             try:
                 for p, conn, kit in ports:
                     self.write(f'{guid}:CONN:PORT{p} "{conn or "Not used"}"')
@@ -1496,12 +1809,15 @@ class KeysightPNA(VISAInstrument):
                 if steps <= 0:
                     raise ValueError("калибровка: прибор не вернул шаги")
                 self._cal = {"channel": c, "done": set(), "busy": None, "kind": "guided",
+                             "was_armed": was_armed,
                              "steps": [self.query(f"{guid}:DESC? {k}").strip().strip('"') for k in range(1, steps + 1)]}
                 return self._cal_status()
             except Exception:
                 if self._cal is None:
                     self._resume_after_write(was_armed)
                 raise
+            finally:
+                self.transport.timeout_ms = old_timeout
         if name == "cal_start_thru":
             if self._gen is not None:
                 raise ValueError("режим генератора: сначала выключите CW")
@@ -1516,20 +1832,35 @@ class KeysightPNA(VISAInstrument):
             if a == b:
                 raise ValueError(f"калибровка по перемычке - только для передачи Sij (i != j), получено {sparam}")
             was_armed = self._armed
+            if self._cal is not None:
+                self._abort_cal_hw()
+                self._cal = None
+                self._publish("cal.busy", False)
             self._abort()
             c = self._stim_ch
+            temp_sparam: str | None = None
             try:
-                meas = self._ensure_sparam_meas(c, sparam)
+                cat = self._catalog(c)
+                existed = any(s == sparam for s in cat.values())
+                meas = self._ensure_sparam_meas(c, sparam, cat)
+                if not existed and sparam not in self._ch_sparams.get(c, set()):
+                    temp_sparam = sparam
                 self.write(f"CALC{c}:PAR:SEL '{meas}'")
                 self.write(f"SENS{c}:CORR:COLL:METH TRAN1")
                 errors = self._check_errors(context=name)
                 if errors:
                     raise ValueError("; ".join(m for _, m in errors))
                 self._cal = {"channel": c, "done": set(), "busy": None, "kind": "thru", "meas": meas,
+                             "temp_sparam": temp_sparam, "was_armed": was_armed,
                              "steps": [f"Connect THRU between port {b} and port {a} ({sparam})"]}
                 return self._cal_status()
             except Exception:
                 if self._cal is None:
+                    if temp_sparam and temp_sparam not in self._ch_sparams.get(c, set()):
+                        try:
+                            self._release_sparam_meas(c, temp_sparam)
+                        except Exception:  # noqa: BLE001
+                            pass
                     self._resume_after_write(was_armed)
                 raise
         if self._cal is None:
@@ -1544,7 +1875,7 @@ class KeysightPNA(VISAInstrument):
                 self.write(f"CALC{c}:PAR:SEL '{self._cal['meas']}'")
                 self.arm_opc(f"SENS{c}:CORR:COLL:ACQ THRU")
             else:
-                self.arm_opc(f"{guid}:ACQ STAN{k}")
+                self.arm_opc(f"{guid}:ACQ STAN{k},ASYN")
             self._cal["busy"] = k
             self._publish("cal.busy", True)
             return k
@@ -1554,29 +1885,43 @@ class KeysightPNA(VISAInstrument):
                 raise ValueError(f"имя cal set: буквы, цифры, _ и -, до 32 знаков (получено {cset!r})")
             if self._cal["busy"] is not None or len(self._cal["done"]) < len(self._cal["steps"]):
                 raise ValueError("калибровка: измерены не все стандарты")
-            if self._cal["kind"] == "thru":
-                self.write(f"CALC{c}:PAR:SEL '{self._cal['meas']}'")
-                self.write(f"SENS{c}:CORR:COLL:SAVE")
+            old_timeout = self.transport.timeout_ms
+            self.transport.timeout_ms = max(old_timeout, 30000)
+            try:
+                existing_csets = set(self._cal_list())
+                if self._cal["kind"] == "thru":
+                    self.write(f"CALC{c}:PAR:SEL '{self._cal['meas']}'")
+                    self.write(f"SENS{c}:CORR:COLL:SAVE")
+                    self.query("*OPC?")
+                    if cset.upper() != f"CH{c}_CALREG":
+                        if cset in existing_csets:
+                            self.write(f'CSET:DEL "{cset}"')
+                        self.write(f'SENS{c}:CORR:CSET:COPY "{cset}"')
+                        self.write(f'SENS{c}:CORR:CSET:ACT "{cset}",0')
+                else:
+                    if cset in existing_csets:
+                        self.write(f'{guid}:SAVE:CSET "{cset}"')
+                    else:
+                        self.write(f"{guid}:SAVE 0")
+                        self.query("*OPC?")
+                        self.write(f'SENS{c}:CORR:CSET:COPY "{cset}"')
+                        self.write(f'SENS{c}:CORR:CSET:ACT "{cset}",0')
                 self.query("*OPC?")
-                self.write(f'SENS{c}:CORR:CSET:COPY "{cset}"')
-                self.write(f'SENS{c}:CORR:CSET:ACT "{cset}",0')
-            else:
-                self.write(f'{guid}:SAVE:CSET "{cset}"')
-            self.query("*OPC?")
-            errors = self._check_errors(context=name)
-            if errors:
-                raise ValueError("; ".join(m for _, m in errors))
+                errors = self._check_errors(context=name)
+                if errors:
+                    raise ValueError("; ".join(m for _, m in errors))
+            finally:
+                self.transport.timeout_ms = old_timeout
+            tsp = self._cal.get("temp_sparam")
+            if tsp and tsp not in self._ch_sparams.get(c, set()):
+                try:
+                    self._release_sparam_meas(c, tsp)
+                except Exception:  # noqa: BLE001
+                    pass
             self._cal_end()
             return self._cal_list()
         if name == "cal_abort":
-            if self._cal is not None and self._cal["busy"] is not None:
-                try:
-                    self.write("ABOR")
-                    self.write(f"SENS{c}:SWE:MODE HOLD")
-                except Exception:  # noqa: BLE001
-                    pass
-                self._opc_pending = False
-                self.opc_latched = False
+            self._abort_cal_hw()
             self._cal_end()
             return None
         return super().run_custom_action(name, args)
@@ -1588,27 +1933,23 @@ class KeysightPNA(VISAInstrument):
 
     def _cal_end(self) -> None:
         c = self._cal["channel"] if self._cal else self._stim_ch
+        was_armed = bool(self._cal.get("was_armed")) if self._cal else False
         self._cal = None
         self._publish("cal.busy", False)
         self._x_cache.pop(c, None)
         if c == self._stim_ch:
             self._read_keys(STIM_KEYS)
-        if self._continuous:
-            self._ensure_continuous()
-            self._clear_oper_events()
-            self._last_cont_read = time.monotonic()
+        self._resume_after_write(was_armed)
 
     # ------------------------------------------------- состояния в памяти прибора
     def _state_dirs(self) -> tuple[str, list[str]]:
         path = self.query("MMEM:CDIR?").strip().strip('"')
-        names = [e.strip() for e in re.split(r'[",]', self.query("MMEM:CAT?")) if e.strip()]
+        names = self._names(self.query("MMEM:CAT?"))
         return path, sorted({n for n in names if "." not in n}, key=str.lower)
 
     def _state_list(self) -> list[str]:
-        reply = self.query("MMEM:CAT?")
         names = []
-        for entry in re.split(r'[",]', reply):
-            file = entry.strip()
+        for file in self._names(self.query("MMEM:CAT?")):
             if file.lower().endswith(STATE_EXT):
                 names.append(file[:-len(STATE_EXT)])
         return sorted(set(names))
@@ -1622,6 +1963,8 @@ class KeysightPNA(VISAInstrument):
             self.write(f"MMEM:DEL {file}")
             self._check_errors(context=name)
             return
+        if self._cal is not None:
+            raise ValueError("идёт калибровка")
         was_armed = self._armed
         if name == "state_save":
             old_timeout = self.transport.timeout_ms
@@ -1633,6 +1976,8 @@ class KeysightPNA(VISAInstrument):
             finally:
                 self.transport.timeout_ms = old_timeout
             return
+        if self._gen is not None:
+            raise ValueError("режим генератора: сначала выключите CW перед загрузкой состояния")
         self._abort()
         old_timeout = self.transport.timeout_ms
         self.transport.timeout_ms = max(old_timeout, 30000)
