@@ -250,8 +250,13 @@ def _auto_bounds(lo: float, hi: float, divs: int, *, pad_ratio: float = 0.08) ->
     step = _nice_step(span, divs)
     nice_lo = math.floor(lo / step) * step
     nice_hi = nice_lo + step * divs
-    while nice_hi < hi - 1e-12 * step:
-        step = _nice_step(span * 1.15, divs)
+    for _ in range(64):
+        if nice_hi >= hi - 1e-12 * step:
+            break
+        next_step = _nice_step(step * divs * 1.05, divs)
+        if not math.isfinite(next_step) or next_step <= step:
+            next_step = step * 2.0
+        step = next_step
         nice_lo = math.floor(lo / step) * step
         nice_hi = nice_lo + step * divs
     return nice_lo, nice_hi
@@ -442,6 +447,10 @@ class PlotWidget(QWidget):
         self._chips_strip_rect = QRectF()
         self._chips_scroll_x: float = 0.0
         self._chips_max_scroll: float = 0.0
+        self._hovered: bool = False
+        self._external_hover: bool = False
+        self._last_y_inset: float = 0.0
+        self._last_x_inset: float = 0.0
         self._cur_x_range: tuple[float, float] = (0.0, 1.0)
         self._cur_x_ranges: list[tuple[float, float]] = []
         self._cur_x_units: list[str] = []
@@ -2795,7 +2804,7 @@ class PlotWidget(QWidget):
                self.show_grid, self.show_points, self.show_point_values, self.show_peaks,
                self.show_axis_labels, self.draw_frame, self.divs_y, self.manual_x_range, self.manual_y_range,
                sxr_key, syr_key, self.active_series_index,
-               self._legend_scroll_idx, round(self._chips_scroll_x, 1),
+               self._legend_scroll_idx,
                round(self._top_right_pad, 1), round(self._top_left_pad, 1), round(self.top_pad, 1), ov_key)
         if self._cache is not None and self._cache_key == key:
             return self._cache
@@ -2837,6 +2846,8 @@ class PlotWidget(QWidget):
         rect = self._calc_plot_rect(fm, y_labels)
         self._plot_rect = rect
         y_inset, x_inset = self._measure_axis_insets(fm, y_labels)
+        self._last_y_inset = y_inset
+        self._last_x_inset = x_inset
 
         c_border = _c("UI_COLOR_BORDER")
         c_muted = _c("UI_COLOR_BORDER_LIGHT")
@@ -3283,9 +3294,6 @@ class PlotWidget(QWidget):
             p.setPen(c_muted)
             p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.empty_text)
 
-        # Компактная нижняя полоса активных настроек/оверлеев внутри графика (SCALE ×, MEM ×, D−M ×, MK ×, PEAKS ×, …)
-        self._draw_bottom_chips(p, rect, fm, left_inset=y_inset, bottom_inset=x_inset)
-
         # Рамка области графика по всему окну
         if self.draw_frame:
             p.setPen(QPen(c_border, 1.0))
@@ -3299,10 +3307,22 @@ class PlotWidget(QWidget):
             self.show_grid, self.show_points, self.show_point_values, self.show_peaks,
             self.show_axis_labels, self.draw_frame, self.divs_y, self.manual_x_range, self.manual_y_range,
             sxr_key, syr_key, self.active_series_index,
-            self._legend_scroll_idx, round(self._chips_scroll_x, 1),
+            self._legend_scroll_idx,
             round(self._top_right_pad, 1), round(self._top_left_pad, 1), round(self.top_pad, 1), ov_key,
         )
         return pix
+
+    def set_hover_ui(self, hovered: bool) -> None:
+        """Показать/скрыть интерфейсные кнопки графика при наведении на карточку/окно графика."""
+        hovered = bool(hovered)
+        if hovered != self._external_hover:
+            self._external_hover = hovered
+            if not hovered:
+                self._chip_hover = None
+            self.update()
+
+    def _ui_buttons_visible(self) -> bool:
+        return bool(self._hovered or self._external_hover)
 
     def paintEvent(self, e):  # noqa: N802 - Qt
         pix = self._ensure_cache()
@@ -3330,15 +3350,25 @@ class PlotWidget(QWidget):
         if self._legend_more_hover and self._legend_more_hit is not None:
             self._draw_legend_action_row(p, self._legend_more_hit, self._legend_more_text, hovered=True)
 
-        if self._chip_hover is not None:
-            for _hit_r, cid, lbl, _cb, full_r, acc in self._chip_hits:
-                if cid == self._chip_hover:
-                    p.save()
-                    if self._chips_max_scroll > 0.0 and self._chips_strip_rect.isValid():
-                        p.setClipRect(self._chips_strip_rect)
-                    self._draw_setting_chip(p, full_r, lbl, hovered=True, accent_col=acc)
-                    p.restore()
-                    break
+        # Компактная нижняя полоса кнопок сброса настроек (SCALE ×, MEM ×, MK ×, …) — только при наведении мыши
+        if self._ui_buttons_visible() and self._plot_rect.isValid():
+            self._draw_bottom_chips(
+                p, self._plot_rect, QFontMetricsF(self._font),
+                left_inset=self._last_y_inset, bottom_inset=self._last_x_inset,
+            )
+            if self._chip_hover is not None:
+                for _hit_r, cid, lbl, _cb, full_r, acc in self._chip_hits:
+                    if cid == self._chip_hover:
+                        p.save()
+                        if self._chips_max_scroll > 0.0 and self._chips_strip_rect.isValid():
+                            p.setClipRect(self._chips_strip_rect)
+                        self._draw_setting_chip(p, full_r, lbl, hovered=True, accent_col=acc)
+                        p.restore()
+                        break
+        else:
+            self._chip_hits = []
+            self._chips_strip_rect = QRectF()
+            self._chips_max_scroll = 0.0
 
         if self._mouse is not None and self._plot_rect.contains(self._mouse):
             eff, eff_y_units = self._effective_series_and_units()
@@ -3520,6 +3550,7 @@ class PlotWidget(QWidget):
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):  # noqa: N802 - Qt
+        self._hovered = True
         pos = e.position()
         if self._dragging_overlay is not None:
             key, grab_off, box = self._dragging_overlay
@@ -3638,7 +3669,14 @@ class PlotWidget(QWidget):
             return
         super().mouseReleaseEvent(e)
 
+    def enterEvent(self, e):  # noqa: N802 - Qt
+        if not self._hovered:
+            self._hovered = True
+            self.update()
+        super().enterEvent(e)
+
     def leaveEvent(self, e):  # noqa: N802 - Qt
+        self._hovered = False
         self._mouse = None
         self._chip_hover = None
         self._legend_more_hover = False

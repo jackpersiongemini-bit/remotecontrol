@@ -478,7 +478,7 @@ class ActivityMonitor(QObject):
                 self._last_signal[proxy] = now
             self._emit(proxy)
         elif prof == "network_analyzer" and (
-            key in ("s.active", "s.all_active")
+            key in ("s.active", "s.all_active", "traces.catalog")
             or (key.startswith("s") and key.endswith((".enabled", ".trace")))
             or (key.startswith("m") and key.endswith((".enabled", ".trace")))
         ):
@@ -760,8 +760,8 @@ class ActivityMonitor(QObject):
         return res
 
     def vna_traces(self, proxy) -> list[tuple[str, Trace]]:
-        """Трейсы ВАЦ: если у прибора заданы пользовательские трассы (``vna_trace_specs``),
-        считает их на ПК из сырых ``SDATA`` (формат, EDEL, сглаживание); иначе — все активные в dB."""
+        """Трейсы ВАЦ: отображает все активные трассы из состояния прибора (с учётом локального
+        формата/EDEL/SMO из ``vna_trace_specs``, если они заданы; иначе — в dB)."""
         out: list[tuple[str, Trace]] = []
         if proxy.supports("s.active"):
             specs = proxy.vna_trace_specs() if hasattr(proxy, "vna_trace_specs") else ()

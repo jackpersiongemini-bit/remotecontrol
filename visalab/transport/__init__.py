@@ -18,6 +18,7 @@ import logging
 import re
 import socket
 import struct
+import threading
 import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
@@ -102,6 +103,7 @@ def parse_float_block(raw: bytes) -> list[float]:
 
 
 _VISA_LOGGED = False
+_RM_LOCK = threading.Lock()
 
 
 def _log_visa_library(rm) -> None:
@@ -249,15 +251,20 @@ class PyVisaTransport(Transport):
 
     # pyvisa импортируется лениво, чтобы симулятор работал и без него
     def open(self) -> None:
-        import pyvisa
-        from pyvisa import constants
         if self._res is not None:
             self.close()
+        if not self.reachable():
+            raise TransportError(f"{self.address}: прибор не отвечает")
+        import pyvisa
+        from pyvisa import constants
         try:
-            self._rm = pyvisa.ResourceManager(self._backend)
-            _log_visa_library(self._rm)
+            with _RM_LOCK:
+                self._rm = pyvisa.ResourceManager(self._backend)
+                _log_visa_library(self._rm)
+            open_timeout = min(max(int(self._timeout_ms or 2000), 200), 2000)
             self._res = self._rm.open_resource(
                 self.address,
+                open_timeout=open_timeout,
                 read_termination=self._read_term,
                 write_termination=self._write_term,
                 timeout=self._timeout_ms,
@@ -295,8 +302,8 @@ class PyVisaTransport(Transport):
     def is_open(self) -> bool:
         return self._res is not None
 
-    #: сколько ждать ответа узла LAN при проверке перед автоматическим подключением, с
-    REACH_TIMEOUT_S = 1.0
+    #: сколько ждать ответа узла LAN при проверке доступности перед подключением, с
+    REACH_TIMEOUT_S = 0.5
 
     def reachable(self) -> bool:
         """LAN: TCP-соединение с портом прибора (VXI-11 - portmapper 111, HiSLIP - 4880, SOCKET - свой)

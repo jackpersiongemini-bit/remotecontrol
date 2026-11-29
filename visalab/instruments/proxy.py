@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections import defaultdict
@@ -319,6 +320,22 @@ class InstrumentProxy(QObject):
                 return chs
         cur = self._values.get("stim.channel")
         return [int(cur)] if isinstance(cur, int) and cur >= 1 else [1]
+
+    def vna_catalog(self) -> list[tuple[int, str, str]]:
+        """Реальные измерения/трассы в состоянии ВАЦ: ``[(channel, meas_name, sparam), ...]``."""
+        raw = self._values.get("traces.catalog")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                items = json.loads(raw)
+                if isinstance(items, list):
+                    out: list[tuple[int, str, str]] = []
+                    for it in items:
+                        if isinstance(it, dict) and "ch" in it and "name" in it and "sparam" in it:
+                            out.append((int(it["ch"]), str(it["name"]), str(it["sparam"]).upper()))
+                    return out
+            except (TypeError, ValueError):
+                pass
+        return []
 
     def channel_trace(self, channel: int, name: str) -> Trace | None:
         """Последняя комплексная трасса пары ``(channel, sparam)`` или ``None``."""

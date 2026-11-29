@@ -137,6 +137,10 @@ class Instrument(QObject):
         """Существующие каналы ВАЦ, например ``[1, 2]``."""
         return self._proxy.channels_list()
 
+    def vna_catalog(self) -> list[tuple[int, str, str]]:
+        """Реальные измерения/трассы в состоянии ВАЦ: ``[(channel, meas_name, sparam), ...]``."""
+        return self._proxy.vna_catalog()
+
     def channel_trace(self, channel: int, name: str) -> Trace | None:
         """Последняя комплексная трасса пары ``(channel, sparam)`` или ``None``."""
         return self._proxy.channel_trace(channel, name)

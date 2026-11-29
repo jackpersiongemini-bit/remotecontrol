@@ -1,9 +1,10 @@
 """Окно векторного анализатора цепей (2 и 4 порта: Keysight PNA / PNA-L, профиль ``network_analyzer``).
 
-Прибор отдаёт только сырые комплексные ``SDATA`` нужных S-параметров (``S11..S44``) — дисплей
-анализатора не читается и не настраивается. Пользовательские трассы (канал, S-параметр, формат
-``MLOG / PHASE / UPHASE / GDELAY / SWR / LIN_MAG / REAL / IMAG``, электрическая задержка ``EDEL``
-и сглаживание ``SMO``) настраиваются и считаются локально на ПК.
+Каналы и трассы (измерения ``S_ij``) относятся напрямую к самому прибору — при подключении,
+``Sync`` и загрузке состояния ``.csa`` показываются все трассы, существующие в состоянии прибора.
+Данные читаются как сырые комплексные ``SDATA`` (``S11..S44``), а формат отображения
+(``MLOG / PHASE / UPHASE / GDELAY / SWR / LIN_MAG / REAL / IMAG``), электрическая задержка
+``EDEL`` и сглаживание ``SMO`` считаются локально на ПК.
 
 Избранное:
 * ``POW`` — мощность источника (``PowerSpin``), ``RF ON/OFF`` и ``PRST``;
@@ -11,11 +12,11 @@
 
 Закреплённая шапка настроек (без сворачивания, всегда видна сверху настроек):
 * ``CH``  — каналы прибора (чипы ``C1``, ``C2``, ..., ``+`` создать канал, ``−`` удалить);
-* ``TRC`` — пользовательские трассы (чипы с форматом и ``канал·S-параметр``, индикатор снизу —
-  трасса включена, ``+`` новая трасса, ``−`` удалить выбранную).
+* ``TRC`` — трассы прибора (чипы с форматом и ``канал·S-параметр``, индикатор снизу —
+  трасса включена, ``+`` создать трассу на приборе, ``−`` удалить выбранную с прибора).
 
 Разделы настроек:
-* ``TRAC`` — настройки выбранной пользовательской трассы (``CH``, ``READ``, ``SPAR``, ``FMT``,
+* ``TRAC`` — настройки выбранной трассы прибора (``CH``, ``READ``, ``SPAR``, ``FMT``,
   ``EDEL``, ``SMO``, ``ALL / NONE``);
 * ``CH``   — настройки выбранного канала (частоты, точки, полоса ПЧ, время, тип развёртки,
   развёртка мощности ``PSTR / PSTP``, усреднение);
@@ -36,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from PyQt6 import sip
-from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, QSettings, QSize, Qt, QTimer
+from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, QSettings, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from ..coord import Instrument
@@ -374,33 +375,37 @@ class _OwnSmoothButton(IndicatorButton):
 
 
 class OwnTraceEditor(QWidget):
-    """Управление собственными (ПК) трассами ВАЦ.
+    """Управление трассами ВАЦ (зеркало реальных измерений прибора из ``traces.catalog``).
 
-    Каждая трасса задаёт ``(channel, sparam, fmt, enabled, edel_s, smooth, smooth_aper)``.
-    При любом изменении:
-    * список сохраняется в ``QSettings``;
-    * ``proxy.set_vna_trace_specs(traces)`` мгновенно пересчитывает и перерисовывает графики;
-    * ``proxy.set_channel_sparams(...)`` синхронизирует набор уникальных ``(channel, sparam)`` на приборе.
+    Состав трасс (канал, имя измерения, S-параметр) всегда берётся из состояния самого прибора:
+    * ``+`` / ``−`` / ``CH`` / ``SPAR`` меняют трассы напрямую на приборе (``trace_create``,
+      ``trace_delete``, ``trace_move``, ``trace_modify``);
+    * ``READ`` / ``ALL`` / ``NONE`` включают или отключают чтение трасс без их удаления с прибора;
+    * ``FMT``, ``EDEL``, ``SMO`` — локальный расчёт отображения на ПК из сырых комплексных ``SDATA``.
     """
+
+    changed = pyqtSignal()
 
     def __init__(self, proxy: Instrument, settings: QSettings, prefix: str, parent=None):
         super().__init__(parent)
         self.proxy = proxy
         self.settings = settings
-        self.settings_key = f"{prefix}/OWN_TRACES"
-        self.traces: list[VNATraceSpec] = self._load()
-        self.current_id: str | None = self.traces[0].id if self.traces else None
-        self._next_num = self._compute_next_num()
-        self._pending_new_ch_trace: str | None = None
+        self._catalog: list[tuple[int, str, str]] = []
+        self._view_opts: dict[str, dict[str, Any]] = {}
+        self.traces: list[VNATraceSpec] = []
+        self.current_id: str | None = None
+        self._select_id: str | None = None
+        self._pending_move_from: str | None = None
+        self._chip_ids: list[str] = []
 
         self.chips = _OwnTraceChips(self)
         self.chips.selected.connect(self._chip_clicked)
         self.scroll = HScrollArea(self.chips, TRACE_CHIP_HEIGHT)
 
-        self.channel = MenuButton([], self._channel_picked, "VNA channel for this trace (pick NEW to create a channel)")
+        self.channel = MenuButton([], self._channel_picked, "VNA channel for this trace (pick NEW to move to a new channel)")
         self.read = _OwnReadButton(self)
         self.read.clicked.connect(self.toggle_read)
-        self.sparam = MenuButton([], self._sparam_picked, "S-parameter measured on the selected channel")
+        self.sparam = MenuButton([], self._sparam_picked, "S-parameter of this VNA trace")
         self.format = MenuButton(VNA_FORMAT_LABELS, self._format_picked,
                                  "Display format computed locally on PC from complex SDATA")
 
@@ -419,52 +424,54 @@ class OwnTraceEditor(QWidget):
         self.all_btn.setObjectName("choice")
         self.all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.all_btn.setToolTip("Enable all own traces")
+        self.all_btn.setToolTip("Enable reading all traces of the instrument")
         self.all_btn.clicked.connect(self.enable_all)
 
         self.none_btn = QPushButton("NONE")
         self.none_btn.setObjectName("choice")
         self.none_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.none_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.none_btn.setToolTip("Disable all own traces")
+        self.none_btn.setToolTip("Disable reading all traces (keeps traces on the instrument)")
         self.none_btn.clicked.connect(self.disable_all)
 
         self.editors = (self.channel, self.read, self.sparam, self.format,
                         self.edel_edit, self.smooth_btn, self.aper_edit)
 
-        proxy.subscribe("ports", lambda _v: self._on_hw_changed())
-        proxy.subscribe("channels.list", lambda _v: self._on_hw_changed())
+        proxy.subscribe("traces.catalog", lambda _v: self._sync_from_instrument())
+        proxy.subscribe("s.all_active", lambda _v: self._sync_from_instrument())
+        proxy.subscribe("ports", lambda _v: self._show_current())
+        proxy.subscribe("channels.list", lambda _v: self._show_current())
         proxy.subscribe("stim.channel", lambda _v: self._show_current())
         proxy.subscribe("gen.state", lambda _v: self._show_current())
-        proxy.sync_done.connect(self._on_sync_done)
+        proxy.state_changed.connect(lambda _s: self._sync_from_instrument())
         proxy.action_done.connect(self._on_action)
 
-        self._rebuild_chips()
-        self._publish_specs(sync_hw=False)
+        self._sync_from_instrument()
 
-    # -------------------------------------------------------- хранение
-    def _load(self) -> list[VNATraceSpec]:
-        raw = str(self.settings.value(self.settings_key, "", type=str) or "").strip()
-        if raw:
-            try:
-                data = json.loads(raw)
-                if isinstance(data, list) and data:
-                    out = [VNATraceSpec.from_dict(item, f"t{i}") for i, item in enumerate(data, 1)
-                           if isinstance(item, dict)]
-                    if out:
-                        return out
-            except (TypeError, ValueError):
-                pass
-        return [VNATraceSpec("t1", channel=1, sparam="S11", fmt="MLOG", enabled=True)]
+    # -------------------------------------------------------- синхронизация с прибором
+    @staticmethod
+    def _trace_id(ch: int, name: str) -> str:
+        return f"{ch}:{name}"
 
-    def _save(self) -> None:
-        self.settings.setValue(self.settings_key, json.dumps([t.to_dict() for t in self.traces]))
+    def _active_pairs(self) -> set[tuple[int, str]]:
+        raw = self.proxy.value("s.all_active")
+        out: set[tuple[int, str]] = set()
+        if isinstance(raw, str):
+            for tok in re.split(r"[,\s;]+", raw.strip()):
+                if ":" in tok:
+                    c_s, _, sp_s = tok.partition(":")
+                    if c_s.isdigit():
+                        out.add((int(c_s), sp_s.upper()))
+        return out
 
-    def _compute_next_num(self) -> int:
-        nums = [int(m.group(1)) for t in self.traces for m in [re.match(r"^t(\d+)$", t.id)] if m]
-        return max(nums, default=0) + 1
+    def _entry_by_id(self, trace_id: str | None) -> tuple[int, str, str] | None:
+        if trace_id is None:
+            return None
+        for entry in self._catalog:
+            if self._trace_id(entry[0], entry[1]) == trace_id:
+                return entry
+        return None
 
-    # -------------------------------------------------------- выбор / правка
     def spec_by_id(self, trace_id: str | None) -> VNATraceSpec | None:
         if trace_id is None:
             return None
@@ -473,144 +480,152 @@ class OwnTraceEditor(QWidget):
     def current_spec(self) -> VNATraceSpec | None:
         return self.spec_by_id(self.current_id)
 
-    def _replace_current(self, **changes) -> None:
-        if self.current_id is None:
-            return
-        changed = False
-        for i, t in enumerate(self.traces):
-            if t.id == self.current_id:
-                new_t = replace(t, **changes)
-                if new_t != t:
-                    self.traces[i] = new_t
-                    changed = True
-                break
-        if changed:
-            hw_changed = any(k in changes for k in ("channel", "sparam", "enabled"))
-            self._save()
-            self._show_current()
-            self._publish_specs(sync_hw=hw_changed)
-
     def _ports(self) -> int:
         return max(1, min(MAX_PORTS, int(getattr(self.proxy, "ports", 2) or 2)))
 
     def _channels(self) -> list[int]:
         chs = self.proxy.channels_list() if hasattr(self.proxy, "channels_list") else [1]
-        for t in self.traces:
-            if t.channel not in chs:
-                chs = sorted(set(chs) | {t.channel})
         return chs or [1]
 
-    def _sync_hardware(self) -> None:
-        if not self.proxy.is_connected or not self.proxy.supports("s.all_active"):
-            return
-        ports = self._ports()
-        valid = set(_sparams_for_ports(ports))
-        pairs = [(t.channel, t.sparam) for t in self.traces if t.enabled and t.sparam in valid]
-        self.proxy.set_channel_sparams(pairs)
+    def _rebuild_specs(self) -> None:
+        active = self._active_pairs()
+        raw_specs: list[tuple[tuple[int, str, str], VNATraceSpec]] = []
+        counts: dict[tuple[int, str, str], int] = {}
+        for ch, name, sp in self._catalog:
+            tid = self._trace_id(ch, name)
+            opts = self._view_opts.get(tid, {})
+            fmt = str(opts.get("fmt", "MLOG"))
+            edel = float(opts.get("edel_s", 0.0))
+            smooth = bool(opts.get("smooth", False))
+            aper = float(opts.get("smooth_aper", 1.5))
+            muted = bool(opts.get("muted", False))
+            enabled = (ch, sp) in active and not muted
+            spec = VNATraceSpec(tid, channel=ch, sparam=sp, fmt=fmt, enabled=enabled,
+                                edel_s=edel, smooth=smooth, smooth_aper=aper)
+            raw_specs.append(((ch, name, sp), spec))
+            counts[(ch, sp, spec.fmt)] = counts.get((ch, sp, spec.fmt), 0) + 1
 
-    def _publish_specs(self, *, sync_hw: bool = True) -> None:
+        specs: list[VNATraceSpec] = []
+        for (ch, name, sp), spec in raw_specs:
+            if counts[(ch, sp, spec.fmt)] > 1:
+                spec = replace(spec, label=f"{ch}·{sp} {spec.short_format()} [{name}]")
+            specs.append(spec)
+        self.traces = specs
+
+    def _sync_from_instrument(self) -> None:
+        if sip.isdeleted(self):
+            return
+        self._catalog = self.proxy.vna_catalog() if hasattr(self.proxy, "vna_catalog") else []
+        self._rebuild_specs()
+        ids = [t.id for t in self.traces]
+        if self._select_id in ids:
+            self.current_id = self._select_id
+            self._select_id = None
+        elif self.current_id not in ids:
+            self.current_id = ids[0] if ids else None
         if hasattr(self.proxy, "set_vna_trace_specs"):
             self.proxy.set_vna_trace_specs(self.traces)
-        if sync_hw:
-            self._sync_hardware()
-
-    def _on_sync_done(self) -> None:
-        if sip.isdeleted(self):
-            return
-        self._on_hw_changed()
-        self._sync_hardware()
-
-    def _on_hw_changed(self) -> None:
-        if sip.isdeleted(self):
-            return
-        # если удалили канал на приборе — подкорректируем меню; трассы на других каналах остаются видимы
-        self._show_current()
+        if ids != self._chip_ids:
+            self._chip_ids = list(ids)
+            self._rebuild_chips()
+        else:
+            self._show_current()
+        self.changed.emit()
 
     def _on_action(self, name: str, result) -> None:
         if sip.isdeleted(self):
             return
-        if name == "chan_create" and self._pending_new_ch_trace is not None:
-            tid = self._pending_new_ch_trace
-            self._pending_new_ch_trace = None
-            new_ch = self.proxy.value("stim.channel")
-            if isinstance(new_ch, int):
-                for i, t in enumerate(self.traces):
-                    if t.id == tid:
-                        self.traces[i] = replace(t, channel=new_ch)
-                        break
-                self._save()
-                self._show_current()
-                self._publish_specs(sync_hw=True)
-        elif name == "chan_delete" and isinstance(result, (list, tuple)) and result:
-            valid_chs = {int(c) for c in result}
-            fallback = min(valid_chs)
-            changed = False
-            for i, t in enumerate(self.traces):
-                if t.channel not in valid_chs:
-                    self.traces[i] = replace(t, channel=fallback)
-                    changed = True
-            if changed:
-                self._save()
-                self._show_current()
-                self._publish_specs(sync_hw=True)
+        if name == "trace_create" and isinstance(result, dict) and "ch" in result and "name" in result:
+            self._select_id = self._trace_id(int(result["ch"]), str(result["name"]))
+            self._sync_from_instrument()
+        elif name == "trace_move" and isinstance(result, dict) and "ch" in result and "name" in result:
+            new_tid = self._trace_id(int(result["ch"]), str(result["name"]))
+            if self._pending_move_from and self._pending_move_from in self._view_opts:
+                self._view_opts[new_tid] = dict(self._view_opts.pop(self._pending_move_from))
+            self._pending_move_from = None
+            self._select_id = new_tid
+            self._sync_from_instrument()
+        elif name in ("trace_modify", "trace_delete", "chan_create", "chan_delete", "state_recall"):
+            self._pending_move_from = None
+            self._sync_from_instrument()
+
+    def _update_view_opt(self, **changes) -> None:
+        if self.current_id is None:
+            return
+        opts = self._view_opts.setdefault(self.current_id, {})
+        opts.update(changes)
+        self._rebuild_specs()
+        if hasattr(self.proxy, "set_vna_trace_specs"):
+            self.proxy.set_vna_trace_specs(self.traces)
+        self._show_current()
+        self.changed.emit()
+
+    def _sync_read_pairs_to_hw(self) -> None:
+        if not self.proxy.is_connected or not self.proxy.supports("s.all_active"):
+            return
+        pairs = [(t.channel, t.sparam) for t in self.traces if t.enabled]
+        self.proxy.set_channel_sparams(pairs)
 
     # -------------------------------------------------------- действия пользователя
     def create(self) -> None:
-        """``+`` : добавить новую пользовательскую трассу на текущем канале."""
+        """``+`` : создать новую трассу на текущем канале прибора."""
+        if not self.proxy.is_connected or "trace_create" not in self.proxy.actions:
+            return
         cur_ch = self.proxy.value("stim.channel")
         ch = int(cur_ch) if isinstance(cur_ch, int) and cur_ch >= 1 else (
             self.current_spec().channel if self.current_spec() else 1
         )
-        ports = self._ports()
-        used = {t.sparam for t in self.traces if t.channel == ch}
-        preferred = ("S21", "S11", "S41", "S12", "S22", "S31", "S42", "S32", *_sparams_for_ports(ports))
-        valid = set(_sparams_for_ports(ports))
-        sp = next((s for s in preferred if s in valid and s not in used), "S21" if "S21" in valid else "S11")
-        tid = f"t{self._next_num}"
-        self._next_num += 1
-        self.traces.append(VNATraceSpec(tid, channel=ch, sparam=sp, fmt="MLOG", enabled=True))
-        self.current_id = tid
-        self._save()
-        self._rebuild_chips()
-        self._publish_specs(sync_hw=True)
+        self.proxy.action("trace_create", ch)
 
     def delete(self) -> bool:
-        """``−`` : удалить выбранную пользовательскую трассу."""
-        if self.current_id is None:
+        """``−`` : удалить выбранную трассу с прибора."""
+        entry = self._entry_by_id(self.current_id)
+        if entry is None or not self.proxy.is_connected or "trace_delete" not in self.proxy.actions:
             return False
-        idx = next((i for i, t in enumerate(self.traces) if t.id == self.current_id), -1)
-        if idx < 0:
-            return False
-        self.traces.pop(idx)
-        if self.traces:
-            self.current_id = self.traces[min(idx, len(self.traces) - 1)].id
-        else:
-            self.current_id = None
-        self._save()
-        self._rebuild_chips()
-        self._publish_specs(sync_hw=True)
+        ch, name, _sp = entry
+        self._view_opts.pop(self.current_id, None)
+        self.proxy.action("trace_delete", ch, name)
         return True
 
     def toggle_read(self) -> None:
         spec = self.current_spec()
-        if spec is not None:
-            self._replace_current(enabled=not spec.enabled)
+        if spec is None or not self.proxy.is_connected:
+            return
+        want = not spec.enabled
+        self._view_opts.setdefault(spec.id, {})["muted"] = not want
+        for i, t in enumerate(self.traces):
+            if t.id == spec.id:
+                self.traces[i] = replace(t, enabled=want)
+                break
+        if hasattr(self.proxy, "set_vna_trace_specs"):
+            self.proxy.set_vna_trace_specs(self.traces)
+        self._show_current()
+        self.changed.emit()
+        self._sync_read_pairs_to_hw()
 
     def enable_all(self) -> None:
-        if not self.traces:
+        if not self.traces or not self.proxy.is_connected:
             return
+        for t in self.traces:
+            self._view_opts.setdefault(t.id, {})["muted"] = False
         self.traces = [replace(t, enabled=True) for t in self.traces]
-        self._save()
+        if hasattr(self.proxy, "set_vna_trace_specs"):
+            self.proxy.set_vna_trace_specs(self.traces)
         self._show_current()
-        self._publish_specs(sync_hw=True)
+        self.changed.emit()
+        self._sync_read_pairs_to_hw()
 
     def disable_all(self) -> None:
-        if not self.traces:
+        if not self.traces or not self.proxy.is_connected:
             return
+        for t in self.traces:
+            self._view_opts.setdefault(t.id, {})["muted"] = True
         self.traces = [replace(t, enabled=False) for t in self.traces]
-        self._save()
+        if hasattr(self.proxy, "set_vna_trace_specs"):
+            self.proxy.set_vna_trace_specs(self.traces)
         self._show_current()
-        self._publish_specs(sync_hw=True)
+        self.changed.emit()
+        self._sync_read_pairs_to_hw()
 
     def _chip_clicked(self, index: int) -> None:
         if 0 <= index < len(self.traces):
@@ -624,24 +639,28 @@ class OwnTraceEditor(QWidget):
                 self.proxy.set("stim.channel", spec.channel)
 
     def _channel_picked(self, value) -> None:
-        spec = self.current_spec()
-        if spec is None:
+        entry = self._entry_by_id(self.current_id)
+        if entry is None or not self.proxy.is_connected or "trace_move" not in self.proxy.actions:
             return
-        ch = int(value)
-        existing = self.proxy.channels_list() if hasattr(self.proxy, "channels_list") else [1]
-        if ch not in existing and self.proxy.is_connected and "chan_create" in self.proxy.actions:
-            self._pending_new_ch_trace = spec.id
-            self.proxy.action("chan_create", ch)
+        old_ch, name, _sp = entry
+        new_ch = int(value)
+        if new_ch == old_ch:
             return
-        self._replace_current(channel=ch)
-        if self.proxy.is_connected and self.proxy.value("gen.state") is not True:
-            self.proxy.set("stim.channel", ch)
+        self._pending_move_from = self.current_id
+        self.proxy.action("trace_move", old_ch, name, new_ch)
 
     def _sparam_picked(self, value) -> None:
-        self._replace_current(sparam=str(value).upper())
+        entry = self._entry_by_id(self.current_id)
+        if entry is None or not self.proxy.is_connected or "trace_modify" not in self.proxy.actions:
+            return
+        ch, name, old_sp = entry
+        new_sp = str(value).upper()
+        if new_sp == old_sp:
+            return
+        self.proxy.action("trace_modify", ch, name, new_sp)
 
     def _format_picked(self, value) -> None:
-        self._replace_current(fmt=str(value).upper())
+        self._update_view_opt(fmt=str(value).upper())
 
     def _edel_committed(self, text: str | None = None) -> None:
         spec = self.current_spec()
@@ -657,12 +676,12 @@ class OwnTraceEditor(QWidget):
                 self._show_current()
                 return
         val = max(-10.0, min(10.0, val))
-        self._replace_current(edel_s=val)
+        self._update_view_opt(edel_s=val)
 
     def _toggle_smooth(self) -> None:
         spec = self.current_spec()
         if spec is not None:
-            self._replace_current(smooth=not spec.smooth)
+            self._update_view_opt(smooth=not spec.smooth)
 
     def _aper_committed(self, text: str | None = None) -> None:
         spec = self.current_spec()
@@ -675,7 +694,7 @@ class OwnTraceEditor(QWidget):
             self._show_current()
             return
         val = max(0.5, min(25.0, val))
-        self._replace_current(smooth_aper=val)
+        self._update_view_opt(smooth_aper=val)
 
     # -------------------------------------------------------- отрисовка
     def _rebuild_chips(self) -> None:
@@ -686,6 +705,7 @@ class OwnTraceEditor(QWidget):
     def _show_current(self) -> None:
         if sip.isdeleted(self):
             return
+        on = self.proxy.is_connected
         gen = self.proxy.value("gen.state") is True
         cur_ch = self.proxy.value("stim.channel")
         ports = self._ports()
@@ -698,9 +718,9 @@ class OwnTraceEditor(QWidget):
             if t.smooth:
                 extras.append(f"SMO {t.smooth_aper:g}%")
             extra_txt = (" · " + ", ".join(extras)) if extras else ""
-            b.setToolTip(f"Own trace: CH{t.channel} {t.sparam} {t.fmt}{extra_txt}\n"
+            b.setToolTip(f"VNA trace {t.id}: CH{t.channel} {t.sparam} {t.fmt}{extra_txt}\n"
                          f"Click to edit · bottom bar means READ is ON")
-            b.setEnabled((not gen or t.channel == cur_ch) and t.sparam in valid_sparams)
+            b.setEnabled(on and (not gen or t.channel == cur_ch) and t.sparam in valid_sparams)
             b.update()
         ids = [t.id for t in self.traces]
         idx = ids.index(self.current_id) if self.current_id in ids else -1
@@ -710,7 +730,7 @@ class OwnTraceEditor(QWidget):
 
         spec = self.current_spec()
         for w in self.editors:
-            w.setEnabled(spec is not None)
+            w.setEnabled(on and spec is not None)
         if spec is None:
             for w in (self.channel, self.sparam, self.format):
                 w.show_value(None)
@@ -725,6 +745,7 @@ class OwnTraceEditor(QWidget):
         new_ch = max(chs) + 1
         self.channel.choices = tuple((f"C{c}", c) for c in chs) + ((f"C{new_ch} NEW", new_ch),)
         self.channel.show_value(spec.channel)
+        self.channel.setEnabled(on and not gen)
         self.sparam.choices = tuple((s, s) for s in valid_sparams)
         self.sparam.show_value(spec.sparam)
         self.format.show_value(spec.fmt)
@@ -1219,7 +1240,7 @@ class VNAWindow(InstrumentWindow):
                 "VNA channels: click a chip to select the active channel (CH, PWR, TRIG mode, CAL). "
                 "+ creates a new channel, − deletes the active channel."))
 
-        # TRC (несворачиваемая шапка настроек): пользовательские трассы на ПК (формат, EDEL, сглаживание из сырых SDATA)
+        # TRC (несворачиваемая шапка настроек): реальные трассы в состоянии прибора
         if sup("s.active"):
             te = self.trace_editor = OwnTraceEditor(proxy, self.settings, pre)
             tools = self._trc_tools = QWidget()
@@ -1227,12 +1248,12 @@ class VNAWindow(InstrumentWindow):
             tl.setContentsMargins(0, 0, 0, 0)
             tl.setSpacing(PRESET_GAP)
             half = (TRACE_CHIP_HEIGHT - PRESET_GAP) // 2
-            for text, tip, slot in (("+", "Add a new PC-side trace on the active channel", te.create),
-                                    ("−", "Delete the selected trace", te.delete)):
+            for text, tip, slot in (("+", "Create a new trace on the active VNA channel", te.create),
+                                    ("−", "Delete the selected trace from the VNA", te.delete)):
                 tl.addWidget(self._tool(text, tip, slot, half))
             pinned.append(PanelLine("TRC", te.scroll, tools).set_help(
-                "Own PC-side traces computed from raw complex SDATA: click a chip to configure it in Traces. "
-                "Bottom bar — trace is enabled (READ). + add trace, − delete selected."))
+                "Traces in the VNA state: click a chip to configure it in Traces. "
+                "Bottom bar — trace is enabled (READ). + creates a trace on the VNA, − deletes it."))
 
             b = self.data_button = QPushButton("SAVE")
             b.setObjectName("choice")
@@ -1407,6 +1428,7 @@ class VNAWindow(InstrumentWindow):
                 if hasattr(self, "trace_editor"):
                     self.cal_wizard.trace_spec = self.trace_editor.current_spec
                     self.trace_editor.chips.selected.connect(lambda _i: self.cal_wizard._show())
+                    self.trace_editor.changed.connect(self.cal_wizard._show)
                 b = self.cal_button = _CalOpenButton(self.cal_wizard)
                 b.clicked.connect(self.open_cal_window)
                 cal.append(PanelLine("NEW", b))
@@ -1742,5 +1764,3 @@ class VNAWindow(InstrumentWindow):
         elif name == "state_recall":
             if "chan_list" in self.proxy.actions:
                 self.proxy.action("chan_list")
-            if hasattr(self, "trace_editor"):
-                self.trace_editor._sync_hardware()

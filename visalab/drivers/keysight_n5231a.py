@@ -1,23 +1,22 @@
 """Драйвер векторных анализаторов цепей Keysight PNA / PNA-L (2 и 4 порта: N5230C-420, N5231A, N5232A, N5222A...).
 
-Принцип работы (только данные S-параметров, без дисплея прибора):
-* читаются исключительно сырые комплексные данные ``CALC<c>:DATA? SDATA`` (Re, Im) в двоичном
-  формате IEEE 488.2 ``FORM:DATA REAL,64`` + ``FORM:BORD NORM`` (с авто-откатом на ``ASCII,0``,
-  если прибор не принял двоичный формат);
+Принцип работы (состояние прибора — единственный источник истины для каналов и трасс; читаем только ``S_ij``):
+* при подключении, ``sync`` и загрузке состояния (``.csa``) читаются все каналы (``SYST:CHAN:CAT?``)
+  и все измерения (``CALC<c>:PAR:CAT:EXT?``), существующие на приборе — никаких скрытых/временных
+  «собственных» трасс драйвер не создаёт;
+* создание, изменение S-параметра, перенос в другой канал и удаление трасс (``trace_create``,
+  ``trace_modify``, ``trace_move``, ``trace_delete``) и каналов (``chan_create``, ``chan_delete``)
+  выполняются напрямую на самом приборе;
+* данные читаются как сырые комплексные ``CALC<c>:DATA? SDATA`` (Re, Im) в двоичном формате
+  IEEE 488.2 ``FORM:DATA REAL,64`` + ``FORM:BORD NORM`` (с авто-откатом на ``ASCII,0``);
 * точная ось X стимула запрашивается через ``SENS<c>:X?`` (с кэшированием и сбросом при смене
   стимула) — корректно работает для ``LIN``, ``LOG``, ``SEGMENT``, ``POWER`` и ``CW``;
-* дисплейные настройки прибора (шкалы, маркеры, лимиты, форматы ``FDATA``, экранная математика)
-  не читаются и не настраиваются — всё это живёт на стороне ПК;
-* под капотом драйвер сам прозрачно создаёт / переиспользует измерения ``CALC<c>:PAR:DEF:EXT``
-  (и минимально привязывает их к окну через ``DISP:WIND:TRAC:FEED``, чтобы PNA гарантированно
-  выполнял их развёртку) и удаляет созданные собой измерения, когда параметр выключен — чтобы
-  прибор не тратил время на лишние проходы источников по неиспользуемым портам;
 * число портов (2 или 4) определяется при подключении по ``SYST:CAP:HARD:PORT:COUN?`` (с откатом
-  на ``model.ports``): поддерживаются все ``S11..S44``, попортовая мощность ``source.power_p1..p4``,
-  CW-генератор на любой порт ``1..ports``, Touchstone ``snp_read`` (1..4 порта) и калибровка 1..4 портов.
+  на ``SOUR:CAT?`` / ``*IDN?`` / ``model.ports``).
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
@@ -142,13 +141,15 @@ class KeysightPNA(VISAInstrument):
         self._oper_supported: bool = True
         self._x_query_mode: str = "sens"          # "sens" -> SENS#:X? | "calc" -> CALC#:X? | "computed"
         self._x_cache: dict[int, tuple[tuple[float, ...], str, bool]] = {}
+        self._state_reset_seen: bool = False
         self._last_cont_read: float = 0.0
         self._cal_stim: bool = True
         #: идущая калибровка: {"channel", "steps": [описание], "done": {шаг}, "busy": шаг | None, "kind": ...}
         self._cal: dict | None = None
         self._sweep: dict[str, Any] = {}          # последняя завершённая развёртка: s{r}{c}.trace, trace, meas.count
-        self._ch_sparams: dict[int, set[str]] = {}       # канал -> активные S-параметры для чтения
-        self._owned_meas: set[tuple[int, str]] = set()   # измерения, созданные самим драйвером (VL_CH...)
+        self._meas_catalog: list[tuple[int, str, str]] = []  # реальные измерения прибора: [(ch, name, sparam)]
+        self._disabled_pairs: set[tuple[int, str]] = set()   # (ch, sparam), выключенные пользователем (READ OFF)
+        self._ch_sparams: dict[int, set[str]] = {}           # канал -> активные S-параметры для чтения
         self._armed_channels: list[int] = [1]
         self._known_channels: list[int] = [1]
         self._stim_ch: int = 1
@@ -205,11 +206,12 @@ class KeysightPNA(VISAInstrument):
         return sparam_params + port_pow_params + [
             Param("ports", "Портов", I, section=rs, query="<virtual>"),
             Param("channels.list", "Каналы", S, section=st, query="<virtual>"),
+            Param("traces.catalog", "Трассы прибора", S, section=rs, query="<virtual>"),
             Param("s.active", "Активные S-параметры", S, section=rs, query="<virtual>", write="<virtual>",
-                  also_read=(*SPARAM_ENABLED_KEYS, "s.all_active")),
+                  also_read=(*SPARAM_ENABLED_KEYS, "s.all_active", "traces.catalog")),
             Param("s.all_active", "Активные S-параметры по всем каналам", S, section=rs,
                   query="<virtual>", write="<virtual>",
-                  also_read=("s.active", *SPARAM_ENABLED_KEYS, "channels.list")),
+                  also_read=("s.active", *SPARAM_ENABLED_KEYS, "channels.list", "traces.catalog")),
             Param("trace", "Трасса", Kind.TRACE, "", section="Трасса/Трасса", group="SWEEP"),
             Param("meas.count", "Измерений", I, section=rs, group="SWEEP"),
             Param("meas.armed", "Идёт развёртка", B, section=sw, query="<virtual>"),
@@ -303,6 +305,10 @@ class KeysightPNA(VISAInstrument):
             Action("chan_list", "Список каналов"),
             Action("chan_create", "Создать канал"),
             Action("chan_delete", "Удалить канал", confirm="Удалить канал с прибора?"),
+            Action("trace_create", "Создать трассу на приборе"),
+            Action("trace_modify", "Изменить S-параметр трассы"),
+            Action("trace_move", "Перенести трассу в другой канал"),
+            Action("trace_delete", "Удалить трассу с прибора"),
             Action("sparam_set", "Задать активные S-параметры"),
             Action("sparam_all", "Читать все S-параметры"),
             Action("sparam_none", "Не читать S-параметры"),
@@ -448,6 +454,7 @@ class KeysightPNA(VISAInstrument):
                 self.transport.discard_input(wait_ms=50)
                 fmt = self.query("FORM:DATA?").strip().upper()
                 if fmt.startswith("ASC"):
+                    self._state_reset_seen = True
                     self._configure_data_format()
                     self._setup_oper_sync()
                     self._x_cache.clear()
@@ -467,32 +474,14 @@ class KeysightPNA(VISAInstrument):
         self._sweep = {}
         self._x_cache = {}
         self._x_query_mode = "sens"
-        self._owned_meas = set()
+        self._meas_catalog = []
+        self._disabled_pairs = set()
         self._ports = self._detect_ports()
         self._configure_data_format()
 
-        chs = self._channels()
-        first_ch = chs[0]
-        self._stim_ch = first_ch
-        self._armed_channels = [first_ch]
-
-        # распознать измерения VL_CH*, оставшиеся от прошлого сеанса, чтобы уметь их освобождать
-        first_cat: dict[str, str] = {}
-        for ch in chs:
-            cat = self._catalog(ch)
-            if ch == first_ch:
-                first_cat = cat
-            for mname in cat:
-                if mname.startswith(f"VL_CH{ch}_"):
-                    self._owned_meas.add((ch, mname))
-
-        valid_in_cat = [sp for sp in first_cat.values() if self._is_valid_sparam(sp)]
-        if not valid_in_cat:
-            self._ensure_sparam_meas(first_ch, "S11")
-            self._ch_sparams = {first_ch: {"S11"}}
-        else:
-            # по умолчанию включаем первый существующий S-параметр активного канала (не удаляя чужие измерения)
-            self._ch_sparams = {first_ch: {valid_in_cat[0]}}
+        self._refresh_catalog(reset_disabled=True)
+        self._stim_ch = self._known_channels[0]
+        self._armed_channels = self._active_channels()
 
         self._oper_supported = True
         self._oper_seen = False
@@ -521,8 +510,9 @@ class KeysightPNA(VISAInstrument):
         self._gen = None
         self._sweep = {}
         self._x_cache = {}
+        self._meas_catalog = []
+        self._disabled_pairs = set()
         self._ch_sparams = {}
-        self._owned_meas = set()
         self._known_channels = [1]
         self._power_offset = 0.0
         self._power_offset_state = False
@@ -598,29 +588,61 @@ class KeysightPNA(VISAInstrument):
                 out.append(pair)
         return sorted(out, key=lambda p: (p[0], ALL_SPARAMS.index(p[1])))
 
-    # ------------------------------------------------- прозрачное управление измерениями PNA
-    def _ensure_sparam_meas(self, channel: int, sparam: str, cat: dict[str, str] | None = None) -> str:
-        """Найти или создать измерение ``sparam`` на канале ``channel`` (с тихой привязкой к окну,
-        чтобы PNA гарантированно его свипировал)."""
+    # ------------------------------------------------- прямое управление измерениями и трассами PNA
+    def _catalog_json(self) -> str:
+        return json.dumps(
+            [{"ch": c, "name": n, "sparam": sp} for c, n, sp in self._meas_catalog],
+            separators=(",", ":"),
+        )
+
+    def _rebuild_ch_sparams(self) -> None:
+        by_ch: dict[int, set[str]] = {}
+        present_pairs: set[tuple[int, str]] = set()
+        for ch, _name, sp in self._meas_catalog:
+            present_pairs.add((ch, sp))
+            if (ch, sp) not in self._disabled_pairs:
+                by_ch.setdefault(ch, set()).add(sp)
+        self._disabled_pairs &= present_pairs
+        self._ch_sparams = by_ch
+
+    def _refresh_catalog(self, *, reset_disabled: bool = False) -> list[tuple[int, str, str]]:
+        """Прочитать все каналы и измерения напрямую с прибора (единственный источник истины)."""
+        chs = self._channels()
+        entries: list[tuple[int, str, str]] = []
+        for ch in chs:
+            cat = self._catalog(ch)
+            for name, sp in cat.items():
+                if self._is_valid_sparam(sp):
+                    entries.append((ch, name, sp))
+        self._meas_catalog = entries
+        if reset_disabled:
+            self._disabled_pairs.clear()
+        self._rebuild_ch_sparams()
+        if self._stim_ch not in chs:
+            self._stim_ch = chs[0]
+        return list(entries)
+
+    def _create_meas(self, channel: int, sparam: str, cat: dict[str, str] | None = None,
+                     prefix: str | None = None) -> str:
+        """Создать реальное измерение ``sparam`` на канале ``channel`` и привязать к окну прибора."""
         cat = self._catalog(channel) if cat is None else cat
-        owned_name = f"VL_CH{channel}_{sparam}"
-        if cat.get(owned_name) == sparam:
-            self._owned_meas.add((channel, owned_name))
-            return owned_name
-        for name, sp in cat.items():
-            if sp == sparam:
-                if name.startswith(f"VL_CH{channel}_"):
-                    self._owned_meas.add((channel, name))
-                return name
-        name = owned_name
+        base = f"{prefix}_{sparam}" if prefix else f"CH{channel}_{sparam}"
         k = 1
+        name = f"{base}_{k}"
         while name in cat:
             k += 1
-            name = f"VL_CH{channel}_{sparam}_{k}"
+            name = f"{base}_{k}"
         self.write(f"CALC{channel}:PAR:DEF:EXT '{name}','{sparam}'")
         self._feed_measurement(channel, name)
-        self._owned_meas.add((channel, name))
         return name
+
+    def _ensure_sparam_meas(self, channel: int, sparam: str, cat: dict[str, str] | None = None) -> str:
+        """Найти существующее измерение ``sparam`` на канале ``channel`` или создать стандартное ``CH<c>_<Sij>_<k>``."""
+        cat = self._catalog(channel) if cat is None else cat
+        for name, sp in cat.items():
+            if sp == sparam:
+                return name
+        return self._create_meas(channel, sparam, cat)
 
     def _try_feed_window(self, win: int, name: str) -> bool:
         try:
@@ -640,22 +662,23 @@ class KeysightPNA(VISAInstrument):
             return False
 
     def _feed_measurement(self, channel: int, name: str) -> None:
-        """Привязать измерение к окну прибора (без чтения/изменения шкал, маркеров и формата),
-        чтобы прошивка PNA включала его в развёртку канала."""
+        """Привязать измерение к окну прибора, чтобы прошивка PNA включала его в развёртку канала."""
         if not self._try_feed_window(channel, name) and channel != 1:
             self._try_feed_window(1, name)
 
-    def _release_sparam_meas(self, channel: int, sparam: str) -> None:
-        """Удалить созданное драйвером измерение выключенного S-параметра (если на канале остаётся
-        хотя бы одно другое измерение), чтобы PNA не гонял лишние проходы источников."""
-        cat = self._catalog(channel)
-        if len(cat) <= 1:
+    def _close_empty_window(self, channel: int) -> None:
+        if channel == 1:
             return
-        for name, sp in list(cat.items()):
-            if sp == sparam and (channel, name) in self._owned_meas and len(cat) > 1:
-                self.write(f"CALC{channel}:PAR:DEL '{name}'")
-                self._owned_meas.discard((channel, name))
-                cat.pop(name, None)
+        try:
+            if not re.findall(r"\d+", self.query(f"DISP:WIND{channel}:CAT?")):
+                self.write(f"DISP:WIND{channel}:STAT OFF")
+            self._drain_probe_errors()
+        except TransportTimeout:
+            if not self._try_resync():
+                raise
+            self._drain_probe_errors()
+        except ValueError:
+            self._drain_probe_errors()
 
     def _active_sparams_list(self, channel: int | None = None) -> list[str]:
         c = self._stim_ch if channel is None else channel
@@ -663,6 +686,12 @@ class KeysightPNA(VISAInstrument):
         return [sp for sp in ALL_SPARAMS if sp in sps]
 
     def _publish_sparam_state(self) -> None:
+        ch_str = ",".join(str(c) for c in self._known_channels)
+        if self._values.get("channels.list") != ch_str:
+            self._publish("channels.list", ch_str)
+        cat_str = self._catalog_json()
+        if self._values.get("traces.catalog") != cat_str:
+            self._publish("traces.catalog", cat_str)
         cur_set = self._ch_sparams.get(self._stim_ch, set())
         for sp in ALL_SPARAMS:
             en_key = f"{sp.lower()}.enabled"
@@ -701,20 +730,23 @@ class KeysightPNA(VISAInstrument):
         c = self._stim_ch if channel is None else int(channel)
         wanted = [self._check_sparam(sp) for sp in _canonical_sparams(sparams)]
         wanted_set = set(wanted)
-        old_set = set(self._ch_sparams.get(c, set()))
-        added = [sp for sp in wanted if sp not in old_set]
-        removed = [sp for sp in ALL_SPARAMS if sp in old_set and sp not in wanted_set]
-        if added:
-            cat = self._catalog(c)
-            for sp in added:
-                name = self._ensure_sparam_meas(c, sp, cat)
-                cat[name] = sp
-        if wanted_set:
-            self._ch_sparams[c] = wanted_set
+        existing_on_c = {sp for ch, _n, sp in self._meas_catalog if ch == c}
+        created = False
+        cat: dict[str, str] | None = None
+        for sp in wanted:
+            self._disabled_pairs.discard((c, sp))
+            if sp not in existing_on_c:
+                cat = self._catalog(c) if cat is None else cat
+                mname = self._ensure_sparam_meas(c, sp, cat)
+                cat[mname] = sp
+                created = True
+        for sp in existing_on_c:
+            if sp not in wanted_set:
+                self._disabled_pairs.add((c, sp))
+        if created:
+            self._refresh_catalog(reset_disabled=False)
         else:
-            self._ch_sparams.pop(c, None)
-        for sp in removed:
-            self._release_sparam_meas(c, sp)
+            self._rebuild_ch_sparams()
         self._publish_sparam_state()
         self._prune_inactive_traces()
         return wanted
@@ -726,26 +758,24 @@ class KeysightPNA(VISAInstrument):
             if not 1 <= c <= 200:
                 raise ValueError(f"канал 1..200, получено {c}")
             by_ch.setdefault(c, set()).add(self._check_sparam(sp))
-        old_chs = set(self._ch_sparams)
-        for c in sorted(old_chs | set(by_ch)):
-            wanted = by_ch.get(c, set())
-            old = set(self._ch_sparams.get(c, set()))
-            added = [sp for sp in ALL_SPARAMS if sp in wanted and sp not in old]
-            removed = [sp for sp in ALL_SPARAMS if sp in old and sp not in wanted]
-            if added:
-                cat = self._catalog(c)
-                for sp in added:
-                    name = self._ensure_sparam_meas(c, sp, cat)
-                    cat[name] = sp
-            if wanted:
-                self._ch_sparams[c] = wanted
-            else:
-                self._ch_sparams.pop(c, None)
-            for sp in removed:
-                self._release_sparam_meas(c, sp)
-        ch_str = ",".join(str(x) for x in self._channels())
-        if self._values.get("channels.list") != ch_str:
-            self._publish("channels.list", ch_str)
+        existing_pairs = {(ch, sp) for ch, _n, sp in self._meas_catalog}
+        wanted_pairs = {(c, sp) for c, sps in by_ch.items() for sp in sps}
+        created = False
+        cats: dict[int, dict[str, str]] = {}
+        for c, sp in sorted(wanted_pairs, key=lambda p: (p[0], ALL_SPARAMS.index(p[1]))):
+            self._disabled_pairs.discard((c, sp))
+            if (c, sp) not in existing_pairs:
+                cat = cats.setdefault(c, self._catalog(c))
+                mname = self._ensure_sparam_meas(c, sp, cat)
+                cat[mname] = sp
+                created = True
+        for c, sp in existing_pairs:
+            if (c, sp) not in wanted_pairs:
+                self._disabled_pairs.add((c, sp))
+        if created:
+            self._refresh_catalog(reset_disabled=False)
+        else:
+            self._rebuild_ch_sparams()
         self._publish_sparam_state()
         self._prune_inactive_traces()
         return self._all_active_pairs()
@@ -938,6 +968,8 @@ class KeysightPNA(VISAInstrument):
             return self._ports
         if key == "channels.list":
             return ",".join(str(c) for c in self._channels())
+        if key == "traces.catalog":
+            return self._catalog_json()
         if key == "s.active":
             return ",".join(self._active_sparams_list())
         if key == "s.all_active":
@@ -993,6 +1025,7 @@ class KeysightPNA(VISAInstrument):
 
     def _sync_all(self) -> None:
         self._x_cache.clear()
+        self._refresh_catalog(reset_disabled=False)
         self._read_keys(list(self._params))
         if self._cal is None and not self._is_triggered() and self._all_active_pairs():
             self._safe_read_trace()
@@ -1288,7 +1321,7 @@ class KeysightPNA(VISAInstrument):
         self._x_cache[channel] = res
         return res
 
-    def _read_trace(self) -> None:
+    def _read_trace(self, _retried: bool = False) -> None:
         """Прочитать комплексные ``SDATA`` всех активных (канал, S-параметр) (в CW — только канал генератора)."""
         if self._gen is not None:
             gc = self._gen[0]
@@ -1312,21 +1345,54 @@ class KeysightPNA(VISAInstrument):
             k: self._values.get(k)
             for k in ("sweep.type", "bw.if", "source.power", "avg.state", "avg.count", "cal.state", "cal.set")
         }
-        cats: dict[int, dict[str, str]] = {}
+        meas_by_pair: dict[tuple[int, str], str] = {}
+        for ch, mname, sp in self._meas_catalog:
+            meas_by_pair.setdefault((ch, sp), mname)
+
         # публикуем сначала остальные каналы, а активный stim.channel — последним, чтобы s{r}{c}.trace
         # в _values всегда принадлежали stim.channel, а proxy._channel_traces получил данные всех каналов
         ordered_pairs = sorted(pairs, key=lambda p: (1 if p[0] == self._stim_ch else 0, p[0], ALL_SPARAMS.index(p[1])))
         published_traces: list[tuple[int, str, Trace]] = []
-        stim_keys: set[str] = set()
         first_stim: Trace | None = None
         first_any: Trace | None = None
+        catalog_refreshed = False
 
         for c, sp in ordered_pairs:
-            cat = cats.setdefault(c, self._catalog(c))
-            meas_name = self._ensure_sparam_meas(c, sp, cat)
-            cat[meas_name] = sp
+            meas_name = meas_by_pair.get((c, sp))
+            if meas_name is None and not catalog_refreshed:
+                self._refresh_catalog(reset_disabled=False)
+                self._publish_sparam_state()
+                catalog_refreshed = True
+                meas_by_pair = {}
+                for ch, mn, s in self._meas_catalog:
+                    meas_by_pair.setdefault((ch, s), mn)
+                meas_name = meas_by_pair.get((c, sp))
+            if meas_name is None:
+                continue
+            self._state_reset_seen = False
             self.write(f"CALC{c}:PAR:SEL '{meas_name}'")
-            raw = self._query_data_block(f"CALC{c}:DATA? SDATA")
+            try:
+                raw = self._query_data_block(f"CALC{c}:DATA? SDATA")
+            except (TransportError, ValueError):
+                # Возможно, на передней панели PNA нажали Preset или удалили трассу — перечитываем каталог прибора
+                if not _retried and not catalog_refreshed:
+                    self._drain_probe_errors()
+                    self._refresh_catalog(reset_disabled=True)
+                    self._publish_sparam_state()
+                    self._prune_inactive_traces()
+                    if self._all_active_pairs():
+                        self._read_trace(_retried=True)
+                    return
+                raise
+            if self._state_reset_seen and not _retried and not catalog_refreshed:
+                self._state_reset_seen = False
+                self._drain_probe_errors()
+                self._refresh_catalog(reset_disabled=True)
+                self._publish_sparam_state()
+                self._prune_inactive_traces()
+                if self._all_active_pairs():
+                    self._read_trace(_retried=True)
+                return
             n_pairs = len(raw) // 2
             if not n_pairs:
                 continue
@@ -1344,10 +1410,8 @@ class KeysightPNA(VISAInstrument):
             tr = Trace(x_vals, re_vals, x_unit=x_unit, y_unit="", name=sp, im=im_vals,
                        uniform=uniform, meta=meta)
             published_traces.append((c, f"{sp.lower()}.trace", tr))
-            if c == self._stim_ch:
-                stim_keys.add(f"{sp.lower()}.trace")
-                if first_stim is None:
-                    first_stim = tr
+            if c == self._stim_ch and first_stim is None:
+                first_stim = tr
             if first_any is None:
                 first_any = tr
 
@@ -1504,18 +1568,18 @@ class KeysightPNA(VISAInstrument):
                 self._abort()
             try:
                 if ch not in existing or not self._catalog(ch):
-                    self._ensure_sparam_meas(ch, "S11")
+                    self._create_meas(ch, "S11")
                 self._stim_ch = ch
                 self._x_cache.pop(ch, None)
-                chs = self._channels()
-                self._publish("channels.list", ",".join(str(c) for c in chs))
+                self._refresh_catalog(reset_disabled=False)
+                chs = list(self._known_channels)
                 self._publish("stim.channel", ch)
                 self._publish_sparam_state()
                 self._read_keys(STIM_KEYS)
                 self._check_errors(context=name)
                 return chs
             finally:
-                self._resume_after_write(was_armed)
+                self._resume_after_write(was_armed, immediate_read=True)
         if name == "chan_delete":
             if self._cal is not None:
                 raise ValueError("идёт калибровка")
@@ -1533,31 +1597,134 @@ class KeysightPNA(VISAInstrument):
             try:
                 for mname in list(self._catalog(ch)):
                     self.write(f"CALC{ch}:PAR:DEL '{mname}'")
-                    self._owned_meas.discard((ch, mname))
-                if ch != 1:
-                    try:
-                        if not re.findall(r"\d+", self.query(f"DISP:WIND{ch}:CAT?")):
-                            self.write(f"DISP:WIND{ch}:STAT OFF")
-                        self._drain_probe_errors()
-                    except TransportTimeout:
-                        if not self._try_resync():
-                            raise
-                        self._drain_probe_errors()
-                    except ValueError:
-                        self._drain_probe_errors()
-                self._ch_sparams.pop(ch, None)
+                self._close_empty_window(ch)
                 self._x_cache.pop(ch, None)
                 self._armed_channels = [c for c in self._armed_channels if c != ch]
-                chs = self._channels()
-                if self._stim_ch not in chs:
-                    self._stim_ch = chs[0]
+                old_stim = self._stim_ch
+                self._refresh_catalog(reset_disabled=False)
+                chs = list(self._known_channels)
+                if self._stim_ch != old_stim:
                     self._publish("stim.channel", self._stim_ch)
                     self._read_keys(STIM_KEYS)
-                self._publish("channels.list", ",".join(str(c) for c in chs))
                 self._publish_sparam_state()
                 self._prune_inactive_traces()
                 self._check_errors(context=name)
                 return chs
+            finally:
+                self._resume_after_write(was_armed)
+        if name == "trace_create":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
+            ch = int(args[0]) if args and args[0] is not None else self._stim_ch
+            if not 1 <= ch <= 200:
+                raise ValueError(f"канал 1..200, получено {ch}")
+            if self._gen is not None and ch != self._gen[0]:
+                raise ValueError(f"режим генератора на канале {self._gen[0]}: сначала выключите CW")
+            if len(args) >= 2 and args[1]:
+                sp = self._check_sparam(str(args[1]))
+            else:
+                used = {s for c, _n, s in self._meas_catalog if c == ch}
+                valid = [f"S{r}{c}" for r in range(1, self._ports + 1) for c in range(1, self._ports + 1)]
+                preferred = ("S21", "S11", "S41", "S12", "S22", "S31", "S42", "S32", *valid)
+                sp = next((s for s in preferred if s in valid and s not in used), "S21" if "S21" in valid else "S11")
+            was_armed = self._armed
+            if not self._continuous:
+                self._abort()
+            try:
+                is_new_ch = ch not in self._known_channels
+                created_name = self._create_meas(ch, sp)
+                self._disabled_pairs.discard((ch, sp))
+                self._refresh_catalog(reset_disabled=False)
+                if is_new_ch and self._gen is None:
+                    self._stim_ch = ch
+                    self._publish("stim.channel", ch)
+                    self._read_keys(STIM_KEYS)
+                self._publish_sparam_state()
+                self._check_errors(context=name)
+                return {"ch": ch, "name": created_name, "sparam": sp}
+            finally:
+                self._resume_after_write(was_armed, immediate_read=True)
+        if name == "trace_modify":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
+            if len(args) < 3:
+                raise ValueError("trace_modify: ожидаются (channel, name, sparam)")
+            ch, mname, new_sp = int(args[0]), str(args[1]).strip(), self._check_sparam(str(args[2]))
+            was_armed = self._armed
+            if not self._continuous:
+                self._abort()
+            try:
+                self.write(f"CALC{ch}:PAR:SEL '{mname}'")
+                self.write(f"CALC{ch}:PAR:MOD:EXT '{new_sp}'")
+                self._disabled_pairs.discard((ch, new_sp))
+                self._refresh_catalog(reset_disabled=False)
+                self._publish_sparam_state()
+                self._prune_inactive_traces()
+                self._check_errors(context=name)
+                return {"ch": ch, "name": mname, "sparam": new_sp}
+            finally:
+                self._resume_after_write(was_armed, immediate_read=True)
+        if name == "trace_move":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
+            if len(args) < 3:
+                raise ValueError("trace_move: ожидаются (old_channel, name, new_channel)")
+            old_ch, mname, new_ch = int(args[0]), str(args[1]).strip(), int(args[2])
+            if not 1 <= new_ch <= 200:
+                raise ValueError(f"канал 1..200, получено {new_ch}")
+            if self._gen is not None:
+                raise ValueError("режим генератора: сначала выключите CW")
+            sp = next((s for c, n, s in self._meas_catalog if c == old_ch and n == mname), None)
+            if sp is None:
+                cat = self._catalog(old_ch)
+                sp = cat.get(mname)
+            if not sp:
+                raise ValueError(f"нет измерения {mname!r} на канале {old_ch}")
+            if new_ch == old_ch:
+                return {"ch": old_ch, "name": mname, "sparam": sp}
+            was_armed = self._armed
+            if not self._continuous:
+                self._abort()
+            try:
+                new_name = self._create_meas(new_ch, sp)
+                self.write(f"CALC{old_ch}:PAR:DEL '{mname}'")
+                if not self._catalog(old_ch):
+                    self._close_empty_window(old_ch)
+                self._disabled_pairs.discard((new_ch, sp))
+                self._stim_ch = new_ch
+                self._x_cache.pop(old_ch, None)
+                self._x_cache.pop(new_ch, None)
+                self._refresh_catalog(reset_disabled=False)
+                self._publish("stim.channel", self._stim_ch)
+                self._read_keys(STIM_KEYS)
+                self._publish_sparam_state()
+                self._prune_inactive_traces()
+                self._check_errors(context=name)
+                return {"ch": new_ch, "name": new_name, "sparam": sp}
+            finally:
+                self._resume_after_write(was_armed, immediate_read=True)
+        if name == "trace_delete":
+            if self._cal is not None:
+                raise ValueError("идёт калибровка")
+            if len(args) < 2:
+                raise ValueError("trace_delete: ожидаются (channel, name)")
+            ch, mname = int(args[0]), str(args[1]).strip()
+            was_armed = self._armed
+            if not self._continuous:
+                self._abort()
+            try:
+                self.write(f"CALC{ch}:PAR:DEL '{mname}'")
+                if ch != 1 and not self._catalog(ch):
+                    self._close_empty_window(ch)
+                old_stim = self._stim_ch
+                self._refresh_catalog(reset_disabled=False)
+                if self._stim_ch != old_stim:
+                    self._publish("stim.channel", self._stim_ch)
+                    self._read_keys(STIM_KEYS)
+                self._publish_sparam_state()
+                self._prune_inactive_traces()
+                self._check_errors(context=name)
+                return [{"ch": c, "name": n, "sparam": s} for c, n, s in self._meas_catalog]
             finally:
                 self._resume_after_write(was_armed)
         if name in ("sparam_set", "sparam_all", "sparam_none"):
@@ -1677,19 +1844,20 @@ class KeysightPNA(VISAInstrument):
         )
         avg_n = int(self._values["avg.count"]) if use_avg else 1
         self.transport.timeout_ms = max(old_timeout, int(swt * len(plist) * avg_n * 1000) + 10000)
-        temp_sps: list[str] = []
-        active_set = set(self._ch_sparams.get(c, set()))
+        temp_names: list[str] = []
         try:
             cat = self._catalog(c)
             first_meas: str | None = None
             for sp in names:
-                existed = any(s == sp for s in cat.values())
-                mname = self._ensure_sparam_meas(c, sp, cat)
-                cat[mname] = sp
+                existing = next((mn for mn, s in cat.items() if s == sp), None)
+                if existing is not None:
+                    mname = existing
+                else:
+                    mname = self._create_meas(c, sp, cat, prefix=f"_TMP_CH{c}")
+                    cat[mname] = sp
+                    temp_names.append(mname)
                 if first_meas is None:
                     first_meas = mname
-                if not existed and sp not in active_set:
-                    temp_sps.append(sp)
             if first_meas is not None:
                 self.write(f"CALC{c}:PAR:SEL '{first_meas}'")
             self.write("MMEM:STOR:TRAC:FORM:SNP RI")
@@ -1705,9 +1873,9 @@ class KeysightPNA(VISAInstrument):
             vals = self._query_data_block(f'CALC{c}:DATA:SNP:PORT? "{",".join(map(str, plist))}"')
             self._check_errors(context="snp_read")
         finally:
-            for sp in temp_sps:
+            for mname in temp_names:
                 try:
-                    self._release_sparam_meas(c, sp)
+                    self.write(f"CALC{c}:PAR:DEL '{mname}'")
                 except Exception:  # noqa: BLE001
                     pass
             self.transport.timeout_ms = old_timeout
@@ -1758,10 +1926,10 @@ class KeysightPNA(VISAInstrument):
                 self._drain_probe_errors()
             except Exception:  # noqa: BLE001
                 pass
-        tsp = cal.get("temp_sparam")
-        if tsp and tsp not in self._ch_sparams.get(c, set()):
+        tmeas = cal.get("temp_meas")
+        if tmeas:
             try:
-                self._release_sparam_meas(c, tsp)
+                self.write(f"CALC{c}:PAR:DEL '{tmeas}'")
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1838,27 +2006,29 @@ class KeysightPNA(VISAInstrument):
                 self._publish("cal.busy", False)
             self._abort()
             c = self._stim_ch
-            temp_sparam: str | None = None
+            temp_meas: str | None = None
             try:
                 cat = self._catalog(c)
-                existed = any(s == sparam for s in cat.values())
-                meas = self._ensure_sparam_meas(c, sparam, cat)
-                if not existed and sparam not in self._ch_sparams.get(c, set()):
-                    temp_sparam = sparam
+                existing = next((mn for mn, s in cat.items() if s == sparam), None)
+                if existing is not None:
+                    meas = existing
+                else:
+                    meas = self._create_meas(c, sparam, cat, prefix=f"_TMP_CH{c}")
+                    temp_meas = meas
                 self.write(f"CALC{c}:PAR:SEL '{meas}'")
                 self.write(f"SENS{c}:CORR:COLL:METH TRAN1")
                 errors = self._check_errors(context=name)
                 if errors:
                     raise ValueError("; ".join(m for _, m in errors))
                 self._cal = {"channel": c, "done": set(), "busy": None, "kind": "thru", "meas": meas,
-                             "temp_sparam": temp_sparam, "was_armed": was_armed,
+                             "temp_meas": temp_meas, "was_armed": was_armed,
                              "steps": [f"Connect THRU between port {b} and port {a} ({sparam})"]}
                 return self._cal_status()
             except Exception:
                 if self._cal is None:
-                    if temp_sparam and temp_sparam not in self._ch_sparams.get(c, set()):
+                    if temp_meas:
                         try:
-                            self._release_sparam_meas(c, temp_sparam)
+                            self.write(f"CALC{c}:PAR:DEL '{temp_meas}'")
                         except Exception:  # noqa: BLE001
                             pass
                     self._resume_after_write(was_armed)
@@ -1912,10 +2082,10 @@ class KeysightPNA(VISAInstrument):
                     raise ValueError("; ".join(m for _, m in errors))
             finally:
                 self.transport.timeout_ms = old_timeout
-            tsp = self._cal.get("temp_sparam")
-            if tsp and tsp not in self._ch_sparams.get(c, set()):
+            tmeas = self._cal.get("temp_meas")
+            if tmeas:
                 try:
-                    self._release_sparam_meas(c, tsp)
+                    self.write(f"CALC{c}:PAR:DEL '{tmeas}'")
                 except Exception:  # noqa: BLE001
                     pass
             self._cal_end()

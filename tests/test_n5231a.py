@@ -82,15 +82,48 @@ def test_2_port_vna_rejects_ports_3_and_4_cleanly(make):
     assert not rec.errors
 
 
-def test_creates_default_s11_when_catalog_empty(make):
+def test_empty_catalog_stays_empty_without_creating_hidden_traces(make):
     sim = KeysightPNASim(ports=4)
     sim.meas.clear()
     sim.windows[1].clear()
     drv, sim, rec = make(KeysightPNA, KeysightPNASim, sim=sim)
-    assert rec.values["s.active"] == "S11"
-    assert "VL_CH1_S11" in sim.meas and sim.meas["VL_CH1_S11"]["s"] == "S11"
-    assert "VL_CH1_S11" in sim.windows[1].values()  # тихо привязано к окну, чтобы PNA свипировал
+    assert rec.values["s.active"] == ""
+    assert rec.values["traces.catalog"] == "[]"
+    assert sim.meas == {}
     assert not rec.errors
+
+
+def test_connect_exposes_all_channels_and_traces_from_instrument_state(make):
+    """При подключении драйвер читает и отдаёт ВСЕ трассы всех каналов из состояния прибора,
+    не создавая скрытых/дополнительных измерений."""
+    sim = KeysightPNASim(ports=4)
+    sim.meas = {
+        "T1": {"s": "S11", "fmt": "MLOG", "ch": 1},
+        "T2": {"s": "S21", "fmt": "MLOG", "ch": 1},
+        "T3": {"s": "S12", "fmt": "MLOG", "ch": 2},
+        "T4": {"s": "S41", "fmt": "MLOG", "ch": 2},
+    }
+    sim.stim(2)  # создать стимул второго канала
+    sim.windows[1] = {1: "T1", 2: "T2"}
+    sim.windows[2] = {1: "T3", 2: "T4"}
+    before = set(sim.meas)
+
+    drv, sim, rec = make(KeysightPNA, KeysightPNASim, sim=sim)
+    assert set(sim.meas) == before  # ничего лишнего не создано
+    assert rec.values["channels.list"] == "1,2"
+    assert rec.values["s.all_active"] == "1:S11,1:S21,2:S12,2:S41"
+    assert rec.values["s.active"] == "S11,S21"
+
+    emitted: dict[tuple[int, str], Trace] = {}
+    drv.param_updated.connect(
+        lambda k, v: emitted.__setitem__((int(v.meta["channel"]), v.name), v)
+        if k.endswith(".trace") and isinstance(v, Trace) else None
+    )
+    drv._last_cont_read = 0.0
+    drv.poll()
+    assert set(emitted) == {(1, "S11"), (1, "S21"), (2, "S12"), (2, "S41")}
+    assert all(tr.is_complex for tr in emitted.values())
+    assert not rec.errors and not rec.comm
 
 
 def test_ascii_fallback_when_binary_rejected(make):
@@ -121,8 +154,9 @@ def test_read_s11_and_s41_complex_accuracy_and_lifecycle(vna):
 
     assert setp(drv, rec, "s41.enabled", True) is PStatus.WRITTEN
     assert rec.values["s.active"] == "S11,S41"
-    assert "VL_CH1_S41" in sim.meas and sim.meas["VL_CH1_S41"]["s"] == "S41"
-    assert "VL_CH1_S41" in sim.windows[1].values()
+    assert not any(n.startswith("VL_") for n in sim.meas)
+    s41_name = next(n for n, m in sim.meas.items() if m["s"] == "S41" and m["ch"] == 1)
+    assert s41_name in sim.windows[1].values()
 
     drv.poll()
     t11 = rec.values["s11.trace"]
@@ -147,11 +181,14 @@ def test_read_s11_and_s41_complex_accuracy_and_lifecycle(vna):
     t21 = rec.values["s21.trace"]
     assert abs(complex(t21.y[200], t21.im[200])) > abs(complex(t41.y[200], t41.im[200]))
 
-    # Выключаем S41 -> трасса обнуляется и наше временное измерение удаляется (пользовательское CH1_S11_1 не трогаем)
+    # Выключаем чтение S41 -> трасса обнуляется, но само измерение на приборе остаётся (не удаляем молча)
     assert setp(drv, rec, "s41.enabled", False) is PStatus.WRITTEN
     assert rec.values["s41.trace"] is None
-    assert "VL_CH1_S41" not in sim.meas
+    assert s41_name in sim.meas
     assert "CH1_S11_1" in sim.meas
+    # Явное удаление через trace_delete убирает измерение с прибора
+    drv.run_action("trace_delete", (1, s41_name))
+    assert s41_name not in sim.meas
     assert not rec.errors and not rec.comm
 
 
@@ -623,8 +660,8 @@ def test_real_pna_trig_sour_int_and_no_imm_error(vna):
 
 
 def test_front_panel_preset_auto_recovers_binary_format_and_oper_sync(vna):
-    """Если на передней панели PNA нажали Preset (сброс FORM:DATA в ASC,0 и удаление VL_CH*),
-    драйвер восстанавливает REAL,64, регистр OPER и измерения без обрыва сессии."""
+    """Если на передней панели PNA нажали Preset (сброс FORM:DATA в ASC,0 и сброс трасс до CH1_S11_1),
+    драйвер восстанавливает REAL,64, регистр OPER и синхронизирует каталог с реальным состоянием прибора."""
     drv, sim, rec = vna
     assert setp(drv, rec, "s41.enabled", True) is PStatus.WRITTEN
     drv.poll()
@@ -634,16 +671,18 @@ def test_front_panel_preset_auto_recovers_binary_format_and_oper_sync(vna):
     sim.reset()
     assert sim.form_data == ("ASC", 0)
     assert sim.oper_ntr == 0
-    assert "VL_CH1_S41" not in sim.meas
+    assert list(sim.meas) == ["CH1_S11_1"]
 
     drv._last_cont_read = 0.0
     drv.poll()
     assert drv.state is ConnectionState.CONNECTED
     assert sim.form_data == ("REAL", 64)
     assert sim.oper_ntr == 16
-    assert "VL_CH1_S41" in sim.meas
-    t41 = rec.values["s41.trace"]
-    assert isinstance(t41, Trace) and t41.is_complex and len(t41) == 201
+    assert list(sim.meas) == ["CH1_S11_1"]  # ничего скрытого не досоздано
+    assert rec.values["s.all_active"] == "1:S11"
+    t11 = rec.values["s11.trace"]
+    assert isinstance(t11, Trace) and t11.is_complex and len(t11) == 201
+    assert rec.values["s41.trace"] is None
     assert not rec.errors and not rec.comm
 
 

@@ -81,9 +81,16 @@ def run_windows(specs, doc: str = "", argv=None, parser=None, show: bool | None 
     opened: list[dict] = []
     for n, (window_cls, lab_key) in enumerate(specs):
         visible = settings.value(f"WINDOWS/{lab_key}/VISIBLE", False, type=bool) if show is None else show
-        opened.append(_open(window_cls, lab_key, args, settings, args.address if n == 0 else None, visible))
+        opened.append(_open(window_cls, lab_key, args, settings, args.address if n == 0 else None, visible,
+                            auto_open=False))
         opened[-1]["lab_key"] = lab_key
     keep = setup(opened, args, settings) if setup else None  # noqa: F841 - держим ссылку до выхода
+    if not args.no_connect:
+        QTimer.singleShot(0, lambda: [
+            cur["proxy"].open()
+            for cur in opened
+            if cur.get("proxy") is not None and not sip.isdeleted(cur["proxy"])
+        ])
 
     app.aboutToQuit.connect(lambda: _quit(opened))
     prev_sigint = signal.getsignal(signal.SIGINT)
@@ -159,14 +166,15 @@ def connection_for(window_cls, lab_key: str, lab_path: str, settings: QSettings,
 
 
 def _open(window_cls, lab_key: str, args, settings: QSettings, cli_address: str | None,
-          show: bool = True) -> dict:
+          show: bool = True, *, auto_open: bool = True) -> dict:
     """Открыть прибор (через координатор) и окно; по APPLY в окне - пересоздать. Возвращает {proxy, win}
     (обновляется; ``proxy`` - прибор координатора)."""
     conn = connection_for(window_cls, lab_key, args.lab, settings, args.sim, cli_address)
     kind, address, model, delay, poll_pause = conn["kind"], conn["address"], conn["model"], conn["delay"], conn["poll_pause"]
     current: dict = {}
 
-    def build(kind: str, address: str, model: str | None, pos=None, visible: bool = True) -> None:
+    def build(kind: str, address: str, model: str | None, pos=None, visible: bool = True,
+              connect: bool = True) -> None:
         proxy = COORD.open_instrument(kind, address, model=all_models(settings, kind).get(model) if model else None,
                                       delay=delay, backend=args.backend, latency=args.latency, poll_pause=poll_pause)
         win = window_cls(proxy, settings)
@@ -176,7 +184,7 @@ def _open(window_cls, lab_key: str, args, settings: QSettings, cli_address: str 
         if visible:
             win.show()
         current.update(proxy=proxy, win=win)
-        if not args.no_connect:
+        if connect and not args.no_connect:
             proxy.open()
 
     def reconnect(kind: str, address: str, model: str) -> None:
@@ -196,7 +204,7 @@ def _open(window_cls, lab_key: str, args, settings: QSettings, cli_address: str 
         delay = saved_delay(settings, window_cls.CONNECTION_GROUP)
         poll_pause = saved_poll_pause(settings, window_cls.CONNECTION_GROUP)
         try:
-            build(kind, address, model or None, pos, visible)
+            build(kind, address, model or None, pos, visible, connect=True)
             on_reconnected = current.get("on_reconnected")
             if callable(on_reconnected):
                 on_reconnected(current["win"])
@@ -205,5 +213,5 @@ def _open(window_cls, lab_key: str, args, settings: QSettings, cli_address: str 
             logging.getLogger("visalab").exception("ошибка пересоздания окна %s", window_cls.__name__)
             raise
 
-    build(kind, address, model, None, show)
+    build(kind, address, model, None, show, connect=auto_open)
     return current

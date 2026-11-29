@@ -101,6 +101,8 @@ class VISAInstrument(QObject):
     ESE_MASK: int = 0x3C
     POLL_INTERVAL_MS: int = 500
     TIMEOUT_MS: int = 2000
+    #: короткий таймаут на начальное подключение (open + *IDN?), мс — не ждать молчащий прибор
+    CONNECT_TIMEOUT_MS: int = 2000
     #: сколько подряд неудачных опросов считать обрывом связи
     MAX_POLL_FAILURES: int = 3
     #: проверять ошибки прибора сразу после каждой записи пользователя
@@ -387,13 +389,15 @@ class VISAInstrument(QObject):
         self._read_failed.clear()
         self._opc_pending = False
         self.opc_latched = False
-        self.transport.timeout_ms = self.TIMEOUT_MS
+        connect_timeout = min(self.TIMEOUT_MS, self.CONNECT_TIMEOUT_MS)
+        self.transport.timeout_ms = connect_timeout
         self.transport.open()
         try:
             self.transport.clear()
         except TransportError:
             pass  # не все интерфейсы поддерживают device clear
         self.idn = self.query("*IDN?")
+        self.transport.timeout_ms = self.TIMEOUT_MS
         self.check_identity(self.idn)
         self.identified.emit(self.idn)
         self.write("*CLS")

@@ -167,21 +167,29 @@ def test_own_traces_create_edit_multichannel_and_persist(qtbot, tmp_path):
     finally:
         proxy.shutdown()
 
-    # Повторное открытие окна с тем же ini восстанавливает список трасс и их PC-настройки
-    sim2 = KeysightPNASim(ports=4)
-    proxy2, win2, _s2, _sim2 = _open(qtbot, tmp_path, sim2, ini_name="persist.ini")
+    # Повторное открытие окна на том же приборе отражает реальное состояние прибора (обе трассы)
+    proxy2, win2, _s2, _sim2 = _open(qtbot, tmp_path, sim, ini_name="persist.ini")
     try:
         te2 = win2.trace_editor
-        assert _chips(te2) == ["MLOG\n1·S11", "PHAS\n2·S41"]
-        restored = te2.traces[1]
-        assert restored.channel == 2 and restored.sparam == "S41" and restored.fmt == "PHASE"
-        assert restored.edel_s == pytest.approx(2e-9) and restored.smooth is True
-        # Удаляем выбранную трассу
+        _wait(qtbot, lambda: _chips(te2) == ["MLOG\n1·S11", "MLOG\n2·S41"])
+        assert not any(n.startswith("VL_") for n in sim.meas)
+        # Удаляем выбранную трассу прямо с прибора
         te2.chips.buttons()[1].click()
         assert te2.delete()
-        assert _chips(te2) == ["MLOG\n1·S11"]
+        _wait(qtbot, lambda: _chips(te2) == ["MLOG\n1·S11"])
+        assert len(sim.meas) == 1
     finally:
         proxy2.shutdown()
+
+    # На чистом приборе без лишних трасс окно не досоздаёт скрытые трассы из ini
+    sim_fresh = KeysightPNASim(ports=4)
+    proxy3, win3, _s3, _sim3 = _open(qtbot, tmp_path, sim_fresh, ini_name="persist.ini")
+    try:
+        te3 = win3.trace_editor
+        _wait(qtbot, lambda: _chips(te3) == ["MLOG\n1·S11"])
+        assert list(sim_fresh.meas) == ["CH1_S11_1"]
+    finally:
+        proxy3.shutdown()
 
 
 # ============================================================ 4. Мощность: пресеты и 4-портовая мощность
@@ -340,10 +348,12 @@ def test_data_save_csv_multi_channel(qtbot, vna, tmp_path):
 
     # Создаём 2-ю трассу на канале 2 (101 точка) в формате PHASE
     te.create()
+    _wait(qtbot, lambda: len(te.traces) == 2 and te.chips.checked_index() == 1)
     te.sparam.on_pick("S41")
+    _wait(qtbot, lambda: te.current_spec() is not None and te.current_spec().sparam == "S41")
     te.format.on_pick("PHASE")
     te.channel.on_pick(2)
-    _wait(qtbot, lambda: len(win.read_traces()) == 2 and sim.stim(2)["poin"] == 101)
+    _wait(qtbot, lambda: len(win.read_traces()) == 2 and sim.stim(2)["poin"] == 101 and te.current_spec().channel == 2)
 
     out = tmp_path / "data"
     win.dir_edit.setText(str(out))
@@ -613,10 +623,13 @@ def test_vna_inside_instruments_and_graphs_window(qtbot, tmp_path):
         # Добавляем вторую трассу (2·S41 SWR) и проверяем, что GraphsWindow получает обе с верными единицами
         te = win.trace_editor
         te.create()
+        _wait(qtbot, lambda: len(te.traces) == 2 and te.chips.checked_index() == 1)
         te.sparam.on_pick("S41")
+        _wait(qtbot, lambda: te.current_spec() is not None and te.current_spec().sparam == "S41")
         te.format.on_pick("SWR")
         te.channel.on_pick(2)
-        _wait(qtbot, lambda: len(mon.vna_traces(proxy)) == 2)
+        _wait(qtbot, lambda: len(mon.vna_traces(proxy)) == 2
+              and [lbl for lbl, _tr in mon.vna_traces(proxy)] == ["1·S11 MLOG", "2·S41 SWR"])
 
         traces = mon.vna_traces(proxy)
         assert [lbl for lbl, _tr in traces] == ["1·S11 MLOG", "2·S41 SWR"]

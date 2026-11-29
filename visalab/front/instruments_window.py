@@ -1299,6 +1299,7 @@ class _FloatingCardWindow(Window):
         self.card = card
         self._closing_for_dock = False
         self._last_auto_h = 0
+        self._adjusting_height = False
         self._size_key = f"WINDOW_SIZE/InstrumentFloat.{card.instrument_name}"
         self._pos_key = f"WINDOW_POS/InstrumentFloat.{card.instrument_name}"
         self._heights_key = f"WINDOW_HEIGHTS/InstrumentFloat.{card.instrument_name}"
@@ -1340,17 +1341,25 @@ class _FloatingCardWindow(Window):
         self.adjust_height(force=True)
 
     def adjust_height(self, force: bool = False) -> None:
-        if sip.isdeleted(self) or sip.isdeleted(self.card):
+        if self._adjusting_height or sip.isdeleted(self) or sip.isdeleted(self.card):
             return
-        self.card.body.layout().invalidate()
-        self.card.layout().invalidate()
-        self.layout().invalidate()
-        need_h = max(WINDOW_BAR_HEIGHT + 64, WINDOW_BAR_HEIGHT + self.card.body.sizeHint().height())
-        self.setMinimumHeight(need_h)
-        if force or self.height() < need_h or self.height() == self._last_auto_h:
-            self.resize(self.width(), need_h)
-        self._last_auto_h = need_h
-        self._ensure_resizable()
+        self._adjusting_height = True
+        try:
+            if force:
+                self.card.body.layout().invalidate()
+                self.card.layout().invalidate()
+                self.layout().invalidate()
+            need_h = max(WINDOW_BAR_HEIGHT + 64, WINDOW_BAR_HEIGHT + self.card.body.sizeHint().height())
+            if not force and need_h == self._last_auto_h and self.minimumHeight() == need_h:
+                return
+            self.setMinimumHeight(need_h)
+            if force or self.height() < need_h or self.height() == self._last_auto_h:
+                if self.height() != need_h:
+                    self.resize(self.width(), need_h)
+            self._last_auto_h = need_h
+            self._ensure_resizable()
+        finally:
+            self._adjusting_height = False
 
     def release_card(self) -> None:
         """Вернуть контролы заголовка и тело карточки обратно перед прикреплением."""

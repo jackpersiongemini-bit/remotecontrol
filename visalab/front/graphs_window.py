@@ -437,15 +437,19 @@ class GraphCard(QFrame):
 
     def enterEvent(self, event):  # noqa: N802 - Qt
         super().enterEvent(event)
-        if self.monolithic and not self._floating and not sip.isdeleted(self.controls_bar):
+        if not self._floating and not sip.isdeleted(self.controls_bar):
             self.controls_bar.show()
             self._place_overlays()
+        if not sip.isdeleted(self.plot):
+            self.plot.set_hover_ui(True)
 
     def leaveEvent(self, event):  # noqa: N802 - Qt
         super().leaveEvent(event)
         if not self._floating and not sip.isdeleted(self.controls_bar):
             self.controls_bar.hide()
             self.plot.set_top_right_pad(0.0)
+        if not sip.isdeleted(self.plot):
+            self.plot.set_hover_ui(False)
 
     def set_floating(self, floating: bool) -> None:
         floating = bool(floating)
@@ -454,6 +458,8 @@ class GraphCard(QFrame):
         self._cancel_title_edit()
         self.bar.setVisible(not floating and not self.monolithic)
         self.controls_bar.hide()
+        if not sip.isdeleted(self.plot):
+            self.plot.set_hover_ui(False)
         self.plot.set_draw_frame(self.monolithic)
         if floating:
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -514,13 +520,6 @@ class GraphCard(QFrame):
                 self._cancel_title_edit()
                 return True
             return super().eventFilter(obj, event)
-        if obj in (self.bar, self.controls_bar) and not self._floating and not self.monolithic:
-            if et == QEvent.Type.Enter:
-                self.controls_bar.show()
-                self._place_overlays()
-            elif et == QEvent.Type.Leave:
-                if not (self.bar.underMouse() or self.controls_bar.underMouse()):
-                    self.controls_bar.hide()
         if obj is self.title_label and not self._floating:
             if et == QEvent.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
                 self._begin_title_edit()
@@ -671,11 +670,11 @@ class _FloatingGraphWindow(Window):
         title_lbl.show()
         _repolish(title_lbl)
 
-        controls = [b for b in (mode_btn, set_btn, clr_btn) if b is not None]
-        for btn in controls:
+        self._hover_controls = [b for b in (mode_btn, set_btn, clr_btn) if b is not None]
+        for btn in self._hover_controls:
             btn.setParent(self.titleBar)
             self.titleBar.insert_control_widget(btn, after_minimize=False)
-            btn.show()
+            btn.hide()
 
         bar.drag_moved.connect(lambda gpos: self.drag_moved.emit(card.graph_name, gpos))
         bar.drag_finished.connect(lambda gpos: self.drag_dropped.emit(card.graph_name, gpos))
@@ -707,6 +706,22 @@ class _FloatingGraphWindow(Window):
         if self.layout() is not None:
             self.layout().removeWidget(self.card)
         self.card.restore_bar_widgets()
+
+    def enterEvent(self, e):  # noqa: N802 - Qt
+        super().enterEvent(e)
+        for btn in self._hover_controls:
+            if not sip.isdeleted(btn):
+                btn.show()
+        if not sip.isdeleted(self.card) and not sip.isdeleted(self.card.plot):
+            self.card.plot.set_hover_ui(True)
+
+    def leaveEvent(self, e):  # noqa: N802 - Qt
+        super().leaveEvent(e)
+        for btn in self._hover_controls:
+            if not sip.isdeleted(btn):
+                btn.hide()
+        if not sip.isdeleted(self.card) and not sip.isdeleted(self.card.plot):
+            self.card.plot.set_hover_ui(False)
 
     def event(self, e):  # noqa: N802 - Qt
         res = super().event(e)
