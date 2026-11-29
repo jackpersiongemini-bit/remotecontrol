@@ -457,3 +457,288 @@ def test_pyvisa_discard_input_skips_read_when_mav_zero():
     tr._res = _FakeRes([0x10, 0x00])
     tr.discard_input()
     assert tr._res.reads == 1
+
+
+def test_trig_delay_preserved_in_imm_written_in_bus_and_clamped_in_average(pm):
+    """trig.delay не затирается обратным чтением в IMM, пишется в BUS/HOLD и не шлёт минус в AVER."""
+    drv, sim, rec = pm
+    del sim.history[:]
+    assert setp(drv, rec, "trig.delay", 25e-6) is PStatus.WRITTEN
+    assert rec.values["trig.delay"] == pytest.approx(25e-6)
+    assert not any(c.startswith("TRIG:DEL") for c in sim.history)
+    assert not rec.errors
+
+    assert setp(drv, rec, "trig.source", "BUS") is PStatus.WRITTEN
+    assert sim.cfg["del"] == pytest.approx(25e-6)
+    assert setp(drv, rec, "trig.delay", -10e-6) is PStatus.WRITTEN
+    assert sim.cfg["del"] == pytest.approx(-10e-6)
+
+    # Переход в EXT + AVERAGE с отрицательной задержкой не даёт -221 (ограничивается 0 на датчике)
+    assert setp(drv, rec, "trig.source", "EXT") is PStatus.WRITTEN
+    assert setp(drv, rec, "detector", "AVERAGE") is PStatus.WRITTEN
+    assert sim.cfg["del"] == pytest.approx(0.0)
+    assert setp(drv, rec, "trig.delay", -5e-6) is PStatus.COERCED
+    assert sim.cfg["del"] == pytest.approx(0.0)
+    assert not rec.errors
+
+
+def test_trace_params_and_video_bw_safe_in_average_mode(pm):
+    """BAND:VID, trace.time и trace.offset в DET:FUNC AVER не дают -221 и восстанавливаются при переходе в NORM."""
+    drv, sim, rec = pm
+    assert setp(drv, rec, "video_bw", "HIGH") is PStatus.WRITTEN
+    assert sim.cfg["vid"] == "HIGH"
+
+    # Переход в AVERAGE сам гасит BAND:VID OFF до DET:FUNC AVER
+    assert setp(drv, rec, "detector", "AVERAGE") is PStatus.WRITTEN
+    assert sim.cfg["det"] == "AVER" and sim.cfg["vid"] == "OFF"
+    assert not rec.errors
+
+    # Запись trace.time, trace.offset и video_bw в AVERAGE хранится в тени без -221
+    assert setp(drv, rec, "trace.time", 250e-6) is PStatus.WRITTEN
+    assert setp(drv, rec, "trace.offset", -20e-6) is PStatus.WRITTEN
+    assert setp(drv, rec, "video_bw", "MED") is PStatus.WRITTEN
+    assert not rec.errors
+
+    # Возврат в NORMAL применяет сохранённые video_bw и параметры трассы
+    assert setp(drv, rec, "detector", "NORMAL") is PStatus.WRITTEN
+    assert sim.cfg["vid"] == "MED"
+    assert sim.cfg["trac_time"] == pytest.approx(250e-6)
+    assert not rec.errors
+
+
+def test_level_x_alignment_with_trace_offset_and_delay(pm):
+    """В LEVEL задержанный запуск (t_trig + delay) всегда стоит в x = 0 и не сдвигается на trace.offset."""
+    drv, sim, rec = pm
+    sim.set_signal(on_dbm=0.0, width=100e-6, period=1e-3, off_dbm=-60.0)
+    for k, v in (("trig.level", -10.0), ("trace.offset", -100e-6), ("trig.delay", 0.0),
+                 ("gate.start", 10e-6), ("gate.length", 50e-6), ("trig.source", "INT")):
+        assert setp(drv, rec, k, v) is PStatus.WRITTEN
+    drv.poll()
+    tr = rec.values["trace"]
+    # Фронт импульса должен пересекать -10 dBm около x = 0.0 (а не -100 µs!)
+    cross_x = next(tr.x[i] for i in range(1, len(tr)) if tr.y[i - 1] < -10.0 <= tr.y[i])
+    assert cross_x == pytest.approx(0.0, abs=2e-6)
+    assert rec.values["meas.power"] == pytest.approx(0.0, abs=0.05)
+
+    # При trig.delay = +20 µs задержанный запуск стоит в x = 0, поэтому сам фронт стоит в x = -20 µs
+    assert setp(drv, rec, "trig.delay", 20e-6) is PStatus.WRITTEN
+    drv.poll()
+    tr2 = rec.values["trace"]
+    cross_x2 = next(tr2.x[i] for i in range(1, len(tr2)) if tr2.y[i - 1] < -10.0 <= tr2.y[i])
+    assert cross_x2 == pytest.approx(-20e-6, abs=2e-6)
+    assert rec.values["meas.power"] == pytest.approx(0.0, abs=0.05)
+
+
+def test_level_sw_avg_trace_aligns_random_bus_phases(make):
+    """Программное усреднение трассы в LEVEL выравнивает асинхронные кадры по оси времени t, а не по сырому индексу."""
+    sim = KeysightU2021XASim(bus_phase_s=150e-6)
+    drv, sim, rec = make(KeysightU2021XA, KeysightU2021XASim, sim=sim)
+    sim.set_signal(on_dbm=0.0, width=100e-6, period=1e-3, off_dbm=-60.0)   # 1 mW
+    for k, v in (("trig.level", -10.0), ("gate.start", 10e-6), ("gate.length", 60e-6),
+                 ("sw_avg.count", 2), ("sw_avg.reset_on_change", False), ("sw_avg.trace", True),
+                 ("sw_avg.state", True), ("trig.source", "INT")):
+        assert setp(drv, rec, k, v) is PStatus.WRITTEN
+    drv.poll()
+
+    # Второй кадр снят со сдвигом фазы 450 µs и мощностью 3 mW -> среднее по полке = 2 mW (+3.01 dBm)
+    sim.bus_phase_s = 600e-6
+    sim.set_signal(on_dbm=10.0 * math.log10(3.0), width=100e-6, period=1e-3, off_dbm=-60.0)
+    drv.poll()
+    tr = rec.values["trace"]
+    mid_idx = min(range(len(tr)), key=lambda i: abs(tr.x[i] - 50e-6))
+    pre_idx = min(range(len(tr)), key=lambda i: abs(tr.x[i] - (-50e-6)))
+    assert tr.y[mid_idx] == pytest.approx(10.0 * math.log10(2.0), abs=0.1)
+    assert tr.y[pre_idx] == pytest.approx(-60.0, abs=0.5)
+    assert not rec.errors
+
+
+def test_level_no_false_i0_with_gate_incomplete_gate_holdoff_and_miss_hold(make):
+    """LEVEL: без ложного i=0 при активном стробе, отсев обрезанного строба, holdoff и удержание при пропусках."""
+    sim = KeysightU2021XASim(bus_phase_s=50e-6)
+    drv, sim, rec = make(KeysightU2021XA, KeysightU2021XASim, sim=sim)
+    # Захват начинается в середине импульса (50 µs из 100 µs), период 2 мс > 1.25 мс -> реального фронта в окне нет
+    sim.set_signal(on_dbm=0.0, width=100e-6, period=2e-3, off_dbm=-60.0)
+    for k, v in (("trig.level", -10.0), ("gate.start", 20e-6), ("gate.length", 50e-6), ("trig.source", "INT")):
+        assert setp(drv, rec, k, v) is PStatus.WRITTEN
+    drv.poll()
+    assert rec.values["meas.power"] is None
+
+    # Фронт на t = 1210 µs (из 1250 µs), строб [10, 110] µs выходит за правый край -> обрывок не публикуется
+    sim.bus_phase_s = 790e-6
+    assert setp(drv, rec, "gate.start", 10e-6) is PStatus.WRITTEN
+    assert setp(drv, rec, "gate.length", 100e-6) is PStatus.WRITTEN
+    drv.poll()
+    assert rec.values["meas.power"] is None and rec.values["trace"] is not None
+
+    # Хороший кадр -> измерение 0 dBm; затем пропадает импульс (CW): 2 пропуска удерживают показание, 3-й сбрасывает
+    sim.bus_phase_s = 200e-6
+    sim.set_signal(on_dbm=0.0, width=200e-6, period=1e-3, off_dbm=-60.0)
+    drv.poll()
+    assert rec.values["meas.power"] == pytest.approx(0.0, abs=0.05)
+
+    sim.set_signal(on_dbm=0.0, width=None)
+    drv.poll()
+    assert rec.values["meas.power"] == pytest.approx(0.0, abs=0.05)   # пропуск 1 — удержание
+    drv.poll()
+    assert rec.values["meas.power"] == pytest.approx(0.0, abs=0.05)   # пропуск 2 — удержание
+    drv.poll()
+    assert rec.values["meas.power"] is None                           # пропуск 3 — сигнал действительно пропал
+
+    # Проверка holdoff и гистерезиса напрямую: два близких импульса (шаг 20 µs) при holdoff 50 µs дают 1 фронт
+    drv._sw_trig_holdoff = 50e-6
+    drv._sw_trig_level = -10.0
+    drv._sw_trig_level_auto = False
+    drv._sw_trig_slope = "POS"
+    drv._sw_trig_delay = 0.0
+    drv._sw_gate_start = 2e-6
+    drv._sw_gate_length = 4e-6
+    drv._user_gate_set = True
+    drv._hw_trace_time = 100e-6
+    # 101 точка -> шаг 1 µs; импульс 1 на [10..18] µs с +5 dBm, импульс 2 на [30..38] µs с -5 dBm
+    y = [-60.0] * 101
+    for i in range(10, 19):
+        y[i] = 5.0
+    for i in range(30, 39):
+        y[i] = -5.0
+    out, _ = drv._process_sw_level(y)
+    assert out["meas.power"] == pytest.approx(5.0, abs=0.1)
+
+
+def test_bus_trace_non_instant_opc_fast_poll_and_no_armed_flicker(make):
+    """На реальном не-мгновенном BUS-захвате опрос *OPC идёт с шагом 50 мс без мерцания meas.armed."""
+    sim = KeysightU2021XASim(bus_opc_polls=2)
+    drv, sim, rec = make(KeysightU2021XA, KeysightU2021XASim, sim=sim)
+    drv.set_read_pause(1.5)
+    assert setp(drv, rec, "trace.state", True) is PStatus.WRITTEN
+
+    armed_events = []
+    drv.param_updated.connect(lambda k, v: armed_events.append(v) if k == "meas.armed" else None)
+
+    # Тик 1: отправили INIT + *TRG + *OPC, прибор ещё считает -> быстрый интервал 50 мс
+    drv.poll()
+    assert drv._opc_pending is True
+    assert drv._effective_poll_ms() == 50
+    assert rec.values["trace"] is None
+
+    # Тик 2: *OPC готов -> данные прочитаны, интервал вернулся к 1500 мс, meas.armed не мигал
+    drv.poll()
+    assert drv._opc_pending is False
+    assert drv._effective_poll_ms() == 1500
+    assert rec.values["trace"] is not None
+    assert armed_events == []
+    assert not rec.errors
+
+
+def test_disconnect_restores_hw_from_bus_trace_and_reconnect_works(make):
+    """Штатное отключение в LEVEL возвращает датчик из BUS в IMM и восстанавливает AVER, переподключение не виснет."""
+    drv, sim, rec = make(KeysightU2021XA, KeysightU2021XASim)
+    assert setp(drv, rec, "trig.source", "INT") is PStatus.WRITTEN
+    assert sim.cfg["src"] == "BUS" and sim.cfg["trac"] is True and sim.cfg["coun_auto"] is False
+
+    drv.close_connection()
+    assert sim.cfg["src"] == "IMM" and sim.cfg["trac"] is False and sim.cfg["coun_auto"] is True
+
+    drv.open_connection()
+    assert rec.values["trig.source"] == "IMM" and sim.cfg["cont"] is True
+    assert not rec.errors
+
+
+def test_sw_avg_restores_hw_avg_and_prevents_double_averaging_and_overflow(pm):
+    """SAVG сохраняет и восстанавливает аппаратное усреднение, блокирует двойное усреднение и защищён от OverflowError."""
+    drv, sim, rec = pm
+    assert setp(drv, rec, "avg.count", 16) is PStatus.WRITTEN
+    assert sim.cfg["coun"] == 16 and sim.cfg["coun_auto"] is False
+
+    assert setp(drv, rec, "sw_avg.state", True) is PStatus.WRITTEN
+    assert sim.cfg["coun"] == 1 and rec.values["avg.count"] == 1
+
+    # Попытка увеличить аппаратный avg.count при активном SAVG не включает двойное усреднение (COERCED -> 1)
+    assert setp(drv, rec, "avg.count", 64) is PStatus.COERCED
+    assert sim.cfg["coun"] == 1
+
+    # Выключение SAVG восстанавливает сохранённое аппаратное значение (64)
+    assert setp(drv, rec, "sw_avg.state", False) is PStatus.WRITTEN
+    assert sim.cfg["coun"] == 64 and rec.values["avg.count"] == 64
+
+    # Включение/выключение SAVG внутри LEVEL сохраняет консистентность avg.count и восстанавливает AVER на выходе
+    assert setp(drv, rec, "trig.source", "INT") is PStatus.WRITTEN
+    assert setp(drv, rec, "sw_avg.state", True) is PStatus.WRITTEN
+    assert drv.read_param_raw(drv.params["avg.count"]) == 1
+    assert setp(drv, rec, "sw_avg.state", False) is PStatus.WRITTEN
+    assert sim.cfg["coun"] == 1 and rec.values["avg.count"] == 64
+    assert setp(drv, rec, "trig.source", "IMM") is PStatus.WRITTEN
+    assert sim.cfg["coun"] == 64 and not rec.errors
+
+    # Аномальное число не вызывает OverflowError
+    assert drv._dbm_to_mw(5000.0) is None
+    assert drv._dbm_to_mw(-5000.0) is None
+
+
+def test_connect_hardening_and_initial_int_with_sweep_feed(make):
+    """Подключение сбрасывает FORM REAL / LIST:STAT / CALC:REL и без -221 принимает датчик, уже стоящий в INT."""
+    sim = KeysightU2021XASim()
+    sim.cfg["form"] = "REAL"
+    sim.cfg["list_stat"] = True
+    sim.calc_rel_stat[1] = True
+    sim.cfg["src"] = "INT"
+    sim.cfg["trac_time"] = 500e-6
+    sim.feeds[1] = "POW:AVER ON SWEEP1"
+
+    drv, sim, rec = make(KeysightU2021XA, KeysightU2021XASim, sim=sim)
+    assert sim.cfg["form"] == "ASC"
+    assert sim.cfg["list_stat"] is False
+    assert sim.calc_rel_stat[1] is False
+    assert rec.values["trig.source"] == "INT"
+    assert rec.values["trace.time"] == pytest.approx(500e-6)
+    assert sim.cfg["src"] == "BUS" and sim.cfg["trac"] is True
+    assert not rec.errors
+
+
+def test_offset_clamps_trig_level_sync_keeps_single_armed_and_no_redundant_scpi(pm):
+    """Смена offset поджимает trig.level; sync_all не сбрасывает single-shot; правка delay в LEVEL не шлёт лишний SCPI."""
+    drv, sim, rec = pm
+    assert setp(drv, rec, "offset", 40.0) is PStatus.WRITTEN
+    assert setp(drv, rec, "offset.state", True) is PStatus.WRITTEN
+    assert setp(drv, rec, "trig.level", 35.0) is PStatus.WRITTEN
+    assert setp(drv, rec, "offset.state", False) is PStatus.WRITTEN
+    assert rec.values["trig.level"] == pytest.approx(20.0)
+
+    # В LEVEL правка trig.delay не перепосылает TRIG:SOUR BUS / TRAC:STAT ON
+    assert setp(drv, rec, "trig.source", "INT") is PStatus.WRITTEN
+    del sim.history[:]
+    assert setp(drv, rec, "trig.delay", 10e-6) is PStatus.WRITTEN
+    assert "TRIG:SOUR BUS" not in sim.history and "TRAC:STAT ON" not in sim.history
+
+    # sync_all в одиночном ожидании EXT не сбрасывает meas.armed
+    assert setp(drv, rec, "trig.source", "EXT") is PStatus.WRITTEN
+    drv.run_action("single")
+    assert rec.values["meas.armed"] is True
+    drv.sync_all()
+    assert rec.values["meas.armed"] is True
+
+    # after_resync(cleared=True) + after_poll_timeout() не шлёт двойной INIT
+    del sim.history[:]
+    drv.after_resync(cleared=True)
+    drv.after_poll_timeout()
+    assert sim.history.count("INIT") == 1
+    assert not rec.errors
+
+
+def test_zero_timeout_does_not_mask_error_or_rearm(pm, monkeypatch):
+    """Если CAL:ZERO падает с TransportTimeout, finally не затирает ошибку и не шлёт INIT:CONT ON."""
+    from visalab.transport import TransportTimeout
+
+    drv, sim, rec = pm
+    orig_query = drv.query
+
+    def fail_opc(cmd):
+        if cmd == "*OPC?":
+            raise TransportTimeout("sim cal timeout")
+        return orig_query(cmd)
+
+    monkeypatch.setattr(drv, "query", fail_opc)
+    del sim.history[:]
+    with pytest.raises(TransportTimeout):
+        drv.run_custom_action("zero", ())
+    assert "INIT:CONT ON" not in sim.history
+    assert drv.transport.timeout_ms == drv.TIMEOUT_MS

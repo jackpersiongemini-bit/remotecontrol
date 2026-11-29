@@ -2,27 +2,30 @@
 
 По "U2020 X-Series USB Peak and Average Power Sensors Programming Guide":
 * частота поправки ``FREQ`` (1 кГц ... 1000 ГГц по синтаксису, датчик 50 МГц ... 18 ГГц);
-* режим ``DET:FUNC NORM|AVER``: NORMal - пик/среднее/строб/запуск по уровню, AVERage -
-  только средняя мощность. ``TRIG:SOUR INT`` при AVER даёт -221 Settings conflict, поэтому
-  драйвер сам переводит датчик в NORMal перед выбором запуска по уровню;
-* запуск ``TRIG:SOUR BUS|EXT|HOLD|IMM|INT``, ``TRIG:LEV`` (-40...+20 dBm), ``TRIG:LEV:AUTO``,
-  ``TRIG:SLOP POS|NEG`` (только при INT/EXT, иначе -221), ``TRIG:DEL`` (-1...1 с),
-  ``TRIG:HOLD`` (1 мкс...0.4 с);
-* строб 1: ``SWE1:OFFS:TIME`` (-1...1 с), ``SWE1:TIME`` (0...1 с);
-* результаты: блоки CALC1..3 с ``CALC<n>:FEED1 "POW:AVER|PEAK|PTAV[ ON SWEEP1]"``, чтение ``FETC<n>?``.
-  ``ON SWEEP1`` (строб) разрешён только при запуске INT/EXT, PEAK/PTAV - только в NORMal;
-* ``INITiate`` - перекрываемая команда: ``INIT;*OPC`` взводит бит OPC регистра ESR по окончании
-  измерения. Драйвер ждёт этот бит в опросе, не блокируя поток запросом (при запуске по уровню
-  сигнала может не быть сколько угодно долго);
-* ``CAL:ZERO:AUTO ONCE`` / ``CAL:AUTO ONCE`` + ``*OPC?`` (несколько секунд);
-* временная область: ``TRAC:STAT ON`` (только DET NORM и INIT:CONT OFF), ``SENS:TRAC:TIME`` (25 нс...1 с),
-  ``SENS:TRAC:OFFS:TIME`` (-1...1 с от задержанного запуска), ``TRAC:UNIT DBM``; после каждого измерения
-  ``TRAC:DATA? MRES`` - 1000 точек двоичным блоком float32. При включённой трассе свободный счёт
-  идёт по одному измерению (INIT;*OPC), а не INIT:CONT ON.
+* режим ``DET:FUNC NORM|AVER``: NORMal — пик/среднее/трасса/видеополоса, AVERage — только средняя
+  мощность (отрицательный ``TRIG:DEL``, ненулевая ``BAND:VID`` и ``SENS:TRAC:*`` в AVER дают -221,
+  поэтому драйвер держит их в программной тени и применяет при переходе в NORMal);
+* запуск ``TRIG:SOUR BUS|EXT|HOLD|IMM|INT``:
+  - ``IMM`` без трассы — свободный счёт (``INIT:CONT ON``);
+  - ``IMM`` с трассой (``FREE+TRAC``) и ``INT`` (``LEVEL``, запуск по уровню) — физический датчик
+    работает через ``TRIG:SOUR BUS`` + ``*TRG`` + ``TRAC:STAT ON`` без конфликтов -221; в ``LEVEL``
+    фронт, задержка, блокировка, строб и выравнивание трассы рассчитываются программно по точкам
+    ``TRAC:DATA? MRES`` (1000 точек float32 big-endian);
+  - ``EXT`` — аппаратный внешний запуск с ``TRIG:SLOP``, ``TRIG:DEL``, ``TRIG:HOLD`` и аппаратным
+    стробом 1 (``SWE1:OFFS:TIME``, ``SWE1:TIME``, ``CALC<n>:FEED1 "... ON SWEEP1"``);
+  - ``BUS`` / ``HOLD`` — аппаратный программный запуск (``*TRG``) / удержание;
+* ``INITiate`` — перекрываемая команда: ``INIT;*OPC`` (или ``INIT;*TRG;*OPC``) взводит бит OPC
+  регистра ESR по окончании измерения, опрос не блокирует рабочий поток;
+* поправка ``offset`` / ``offset.state`` применяется программно ровно один раз (аппаратные
+  ``CORR:GAIN2``, ``CALC<n>:GAIN`` и ``CALC<n>:REL`` выключаются при подключении);
+* программное скользящее усреднение ``sw_avg.*`` в линейных мВт (на время работы аппаратное
+  усреднение фиксируется в 1, после выключения восстанавливается; трассы в ``LEVEL`` усредняются
+  с выравниванием по оси времени ``t``);
+* ``CAL:ZERO:AUTO ONCE`` / ``CAL:AUTO ONCE`` + ``*OPC?`` (таймаут 30 с).
 
-Что драйвер меняет в приборе при подключении (без *RST): единицы CALC1..3 в dBm и
-назначение CALC1..3 (среднее/пик/пик-среднее; в стробе 1 при запуске INT/EXT) - чтобы стандартные ключи
-``meas.power``/``meas.peak``/``meas.ptav`` всегда значили одно и то же.
+Что драйвер меняет в приборе при подключении (без *RST): формат ``FORM ASC``, выключение
+``LIST:STAT``, ``CORR:GAIN2``, ``CALC1..3:GAIN/REL``, единицы ``CALC1..3`` и ``TRAC`` в dBm,
+назначение ``CALC1..3`` (среднее / пик / пик-среднее; в стробе 1 при ``EXT``).
 """
 from __future__ import annotations
 
@@ -53,11 +56,13 @@ TRIG_REARM_CLEAR_KEYS = frozenset(("trig.level", "trig.level_auto", "trig.slope"
 #: параметры, которые не требуют команд в физический датчик (не останавливают измерение)
 SOFT_ONLY_KEYS = frozenset(("offset", "offset.state", "sw_avg.count", "sw_avg.reset_on_change", "sw_avg.trace"))
 #: параметры, при изменении которых сбрасывается окно программного усреднения (если включён sw_avg.reset_on_change)
-SW_AVG_RESET_KEYS = frozenset(("freq", "offset", "offset.state", "detector", "trig.source",
+SW_AVG_RESET_KEYS = frozenset(("freq", "offset", "offset.state", "detector", "video_bw", "trig.source",
                                "trig.level", "trig.level_auto", "trig.slope", "trig.delay", "trig.holdoff",
                                "gate.start", "gate.length", "trace.time", "trace.offset"))
 TRACE_RES = "MRES"                     # 1000 точек
 SW_LEVEL_MIN_TRACE_S = 1.25e-3         # дефолтное окно захвата для программного LEVEL (≥ 1 периода при ≥ 1 кГц, шаг 1.25 мкс)
+SW_LEVEL_HOLD_MISSES = 2               # сколько подряд кадров без фронта удерживать прошлое показание (против мерцания на низких PRF)
+BUS_OPC_POLL_MS = 50                   # быстрый интервал проверки *OPC, пока идёт BUS-захват трассы
 CAL_TIMEOUT_MS = 30000
 
 
@@ -70,13 +75,17 @@ class KeysightU2021XA(VISAInstrument):
                  read_pause_s: float | None = None):
         self.model = model
         self._continuous = True
+        self._reset_state()
+        super().__init__(transport, parent, command_delay_s, read_pause_s)
+
+    def _reset_state(self) -> None:
+        """Сбросить все летучие поля драйвера (общая точка инициализации для __init__, connect и close)."""
         self._armed = False
-        self._results: dict[str, float | None] = dict.fromkeys(RESULT_KEYS)
-        #: программная поправка мощности (дБ): аппаратные CORR:GAIN2 / CALC:GAIN выключаются при подключении,
-        #: чтобы поправка гарантированно применялась ровно один раз и не конфликтовала с TRAC:DATA? / TRIG:LEV
+        self._results: dict[str, Any] = dict.fromkeys(RESULT_KEYS)
+        #: программная поправка мощности (дБ): аппаратные CORR:GAIN2 / CALC:GAIN / CALC:REL выключены при подключении
         self._offset: float = 0.0
         self._offset_state: bool = False
-        #: программный видео-уровень (LEVEL / INT): хранится в драйвере, без записи TRIG:SOUR INT / TRIG:LEV в датчик
+        #: программные тени параметров запуска / строба / трассы / видеополосы
         self._sw_trig_level: float = 0.0
         self._sw_trig_level_auto: bool = True
         self._sw_trig_slope: str = "POS"
@@ -85,11 +94,15 @@ class KeysightU2021XA(VISAInstrument):
         self._sw_gate_start: float = 0.0
         self._sw_gate_length: float = 100e-6
         self._sw_trace_offset: float = 0.0
+        self._sw_video_bw: str = "OFF"
         self._user_gate_set: bool = False
         self._user_tracing: bool = False
+        self._user_trace_time: float = 100e-6
+        self._user_trace_time_known: bool = False
         self._sw_level_trace_time_override: bool = False
+        self._sw_level_misses: int = 0
         self._hw_trace_time: float = 100e-6
-        #: сохранённые аппаратные настройки усреднения на время работы LEVEL (в LEVEL аппаратное усреднение выкл.)
+        #: сохранённые аппаратные настройки усреднения (общие для LEVEL и SAVG, где аппаратное = 1)
         self._saved_hw_avg: tuple[bool, bool, int] | None = None
         #: программное скользящее усреднение по последним N замерам в линейных мВт (аппаратное усреднение = 1)
         self._sw_avg_state: bool = False
@@ -98,12 +111,12 @@ class KeysightU2021XA(VISAInstrument):
         self._sw_avg_trace: bool = False
         self._sw_avg_power: deque[float] = deque(maxlen=self._sw_avg_count)
         self._sw_avg_peak: deque[float] = deque(maxlen=self._sw_avg_count)
-        self._sw_avg_traces: deque[list[float]] = deque(maxlen=self._sw_avg_count)
+        self._sw_avg_traces: deque[tuple[list[float], list[float]]] = deque(maxlen=self._sw_avg_count)
         self._trig_level_min = -40.0
         self._trig_level_max = 20.0
         self._batch_active = False
         self._batch_mode_changed = False
-        super().__init__(transport, parent, command_delay_s, read_pause_s)
+        self._resync_rearmed = False
 
     # ------------------------------------------------------------ описание
     def build_params(self):
@@ -182,85 +195,55 @@ class KeysightU2021XA(VISAInstrument):
 
     # --------------------------------------------------------------- хуки
     def on_connected(self) -> None:
-        self._armed = False
-        self._results = dict.fromkeys(RESULT_KEYS)
-        self._offset = 0.0
-        self._offset_state = False
-        self._sw_trig_level = 0.0
-        self._sw_trig_level_auto = True
-        self._sw_trig_slope = "POS"
-        self._sw_trig_delay = 0.0
-        self._sw_trig_holdoff = 1e-6
-        self._sw_gate_start = 0.0
-        self._sw_gate_length = 100e-6
-        self._sw_trace_offset = 0.0
-        self._user_gate_set = False
-        self._user_tracing = False
-        self._sw_level_trace_time_override = False
-        self._hw_trace_time = 100e-6
-        self._saved_hw_avg = None
-        #: программное скользящее усреднение по последним N замерам в линейных мВт (аппаратное усреднение = 1)
-        self._sw_avg_state = False
-        self._sw_avg_count = 8
-        self._sw_avg_reset_on_change = True
-        self._sw_avg_trace = False
-        self._sw_avg_power = deque(maxlen=self._sw_avg_count)
-        self._sw_avg_peak = deque(maxlen=self._sw_avg_count)
-        self._sw_avg_traces = deque(maxlen=self._sw_avg_count)
-        self._trig_level_min = -40.0
-        self._trig_level_max = 20.0
-        self._batch_active = False
-        self._batch_mode_changed = False
+        self._reset_state()
         self.write("INIT:CONT OFF")
         self.write("ABOR")
-        # Выключаем аппаратные поправки датчика (CORR:GAIN2 и CALC:GAIN), чтобы поправка
+        # Гарантируем ASCII-формат для FETC? и отключаем режимы, конфликтующие с трассой/абсолютными dBm
+        self.write("FORM ASC")
+        self.write("LIST:STAT OFF")
+        # Выключаем аппаратные поправки датчика (CORR:GAIN2, CALC:GAIN и CALC:REL), чтобы поправка
         # применялась в драйвере ровно 1 раз и не вызывала двойного сдвига или конфликтов в TRAC:DATA?
         self.write("CORR:GAIN2 0")
         self.write("CORR:GAIN2:STAT OFF")
         for n in FEEDS:
             self.write(f"CALC{n}:GAIN:STAT OFF")
+            self.write(f"CALC{n}:REL:STAT OFF")
             self.write(f"UNIT{n}:POW DBM")
         self.write("TRAC:UNIT DBM")
         det = "NORMAL" if self.query("DET:FUNC?").strip().upper().startswith("NORM") else "AVERAGE"
         hw_src = self._params["trig.source"].from_scpi(self.query("TRIG:SOUR?"))
         if hw_src == "INT":
-            # Аппаратный INT не используем: переводим физический датчик в BUS (для TRAC:STAT ON + *TRG),
+            # Аппаратный INT не используем: сначала снимаем ON SWEEP1, затем переводим физический датчик в BUS,
             # оставляя режим LEVEL (INT) программным
             if det != "NORMAL":
                 self.write("DET:FUNC NORM")
                 det = "NORMAL"
+            self._configure_feeds(det, "BUS")
             self.write("TRIG:SOUR BUS")
+        else:
+            self._configure_feeds(det, hw_src)
         self._values["detector"] = det
         self._values["trig.source"] = hw_src
-        self._configure_feeds(det, hw_src)
         self.opc_latched = False
 
     def on_closed(self) -> None:
-        self._armed = False
-        self._results = dict.fromkeys(RESULT_KEYS)
-        self._offset = 0.0
-        self._offset_state = False
-        self._user_gate_set = False
-        self._user_tracing = False
-        self._sw_level_trace_time_override = False
-        self._saved_hw_avg = None
-        #: программное скользящее усреднение по последним N замерам в линейных мВт (аппаратное усреднение = 1)
-        self._sw_avg_state = False
-        self._sw_avg_count = 8
-        self._sw_avg_reset_on_change = True
-        self._sw_avg_trace = False
-        self._sw_avg_power = deque(maxlen=self._sw_avg_count)
-        self._sw_avg_peak = deque(maxlen=self._sw_avg_count)
-        self._sw_avg_traces = deque(maxlen=self._sw_avg_count)
-        self._trig_level_min = -40.0
-        self._trig_level_max = 20.0
-        self._batch_active = False
-        self._batch_mode_changed = False
+        self._reset_state()
 
     def on_disconnecting(self) -> None:
-        if self._armed:
+        if self._armed or self._opc_pending:
             self.write("ABOR")
             self._armed = False
+            self._opc_pending = False
+        # Если датчик был переведён в служебный BUS-режим (LEVEL или FREE+TRAC), вернуть безопасный IMM
+        # и сохранённое аппаратное усреднение, чтобы при следующем подключении прибор не застрял в BUS.
+        if self._uses_bus_trace:
+            self.write("INIT:CONT OFF")
+            self.write("ABOR")
+            self.write("TRAC:STAT OFF")
+            self.write("TRIG:SOUR IMM")
+            self._restore_hw_avg(publish=False)
+        elif self._saved_hw_avg is not None:
+            self._restore_hw_avg(publish=False)
 
     def _configure_feeds(self, detector: str, source: str) -> None:
         """Назначение CALC1..3 под режим (правила мануала U2020X):
@@ -289,6 +272,11 @@ class KeysightU2021XA(VISAInstrument):
         return self._values.get("trig.source", "IMM") == "IMM"
 
     @property
+    def _hw_delay_active(self) -> bool:
+        """Аппаратная TRIG:DEL активна в EXT/BUS/HOLD (в IMM и программном LEVEL — хранится в драйвере)."""
+        return self._values.get("trig.source") in ("EXT", "BUS", "HOLD")
+
+    @property
     def _uses_bus_trace(self) -> bool:
         """Для захвата трассы в LEVEL и FREE+TRAC датчик держится в TRIG:SOUR BUS (+ *TRG),
         чтобы не ловить -221 на TRAC:STAT ON / TRAC:DATA? при TRIG:SOUR IMM."""
@@ -297,8 +285,14 @@ class KeysightU2021XA(VISAInstrument):
     def is_triggered_mode(self) -> bool:
         return (not self._free_run) or (not self._continuous)
 
+    def _effective_poll_ms(self) -> int:
+        if self._uses_bus_trace and self._opc_pending:
+            return BUS_OPC_POLL_MS
+        return super()._effective_poll_ms()
+
     def _stop_acquisition(self) -> tuple[bool, bool]:
         """Остановить измерение перед записью настройки: (было взведено, был INIT:CONT ON)."""
+        self._resync_rearmed = False
         was_armed = self._armed
         was_cont_free = self._free_run and self._continuous and not self._tracing
         if was_cont_free:
@@ -316,9 +310,38 @@ class KeysightU2021XA(VISAInstrument):
             return float(self._offset)
         return 0.0
 
+    def _save_hw_avg_once(self) -> None:
+        if self._saved_hw_avg is None:
+            self._saved_hw_avg = (
+                bool(self._values.get("avg.state", True)),
+                bool(self._values.get("avg.auto", True)),
+                max(1, int(self._values.get("avg.count") or 1)),
+            )
+
+    def _force_hw_avg_one(self) -> None:
+        self._save_hw_avg_once()
+        self.write("AVER:COUN:AUTO OFF")
+        self.write("AVER:COUN 1")
+
+    def _restore_hw_avg(self, publish: bool = False) -> None:
+        if self._saved_hw_avg is None:
+            return
+        av_state, av_auto, av_count = self._saved_hw_avg
+        self._saved_hw_avg = None
+        self.write(f"AVER {'ON' if av_state else 'OFF'}")
+        if av_auto:
+            self.write("AVER:COUN:AUTO ON")
+        else:
+            self.write("AVER:COUN:AUTO OFF")
+            self.write(f"AVER:COUN {av_count}")
+        if publish:
+            self._publish("avg.state", av_state)
+            self._publish("avg.auto", av_auto)
+            self._publish("avg.count", av_count)
+
     def _desired_sw_trace_time(self) -> float:
         """Длительность захвата SENS:TRAC:TIME на датчике в режиме программного LEVEL."""
-        user_t = float(self._values.get("trace.time") or 100e-6)
+        user_t = float(self._user_trace_time or 100e-6)
         delay = abs(self._sw_trig_delay)
         g_start = abs(self._sw_gate_start)
         g_len = max(0.0, self._sw_gate_length) if self._user_gate_set else 0.0
@@ -326,89 +349,80 @@ class KeysightU2021XA(VISAInstrument):
         base = user_t if self._sw_level_trace_time_override else max(user_t, SW_LEVEL_MIN_TRACE_S)
         return min(1.0, max(25e-9, base, need))
 
+    def _update_sw_level_trace_time(self) -> None:
+        """Обновить только SENS:TRAC:TIME на датчике в режиме программного LEVEL (без повторной полной настройки)."""
+        target_t = self._desired_sw_trace_time()
+        if abs(self._hw_trace_time - target_t) > 1e-12:
+            self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(target_t)}")
+            self._hw_trace_time = target_t
+
     def _enter_sw_level_hw(self) -> None:
         """Перевести физический датчик в чистый быстрый захват трассы через TRIG:SOUR BUS без -221 и таймаутов:
         INIT:CONT OFF -> ABOR -> TRIG:SOUR BUS -> AVER:COUN 1 -> TRAC:STAT ON -> SENS:TRAC:OFFS:TIME 0 -> SENS:TRAC:TIME."""
         self.write("INIT:CONT OFF")
         self.write("ABOR")
         self.write("TRIG:SOUR BUS")
-        if self._saved_hw_avg is None:
-            self._saved_hw_avg = (
-                bool(self._values.get("avg.state", True)),
-                bool(self._values.get("avg.auto", True)),
-                max(1, int(self._values.get("avg.count") or 1)),
-            )
-        self.write("AVER:COUN:AUTO OFF")
-        self.write("AVER:COUN 1")
+        self._force_hw_avg_one()
         self.write("TRAC:STAT ON")
         self.write("SENS:TRAC:OFFS:TIME 0")
         target_t = self._desired_sw_trace_time()
         self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(target_t)}")
         self._hw_trace_time = target_t
 
-    def _leave_sw_level_hw(self, new_det: str, new_src: str) -> None:
+    def _leave_sw_level_hw(self, new_det: str, new_src: str, trace_already_off: bool = False) -> None:
         """Восстановить аппаратные настройки после выхода из программного LEVEL."""
         self._sw_level_trace_time_override = False
-        if self._saved_hw_avg is not None:
-            av_state, av_auto, av_count = self._saved_hw_avg
-            self._saved_hw_avg = None
-            self.write(f"AVER {'ON' if av_state else 'OFF'}")
-            if self._sw_avg_state:
-                self.write("AVER:COUN:AUTO OFF")
-                self.write("AVER:COUN 1")
-            elif av_auto:
-                self.write("AVER:COUN:AUTO ON")
-            else:
-                self.write("AVER:COUN:AUTO OFF")
-                self.write(f"AVER:COUN {av_count}")
+        if not self._sw_avg_state:
+            self._restore_hw_avg(publish=False)
+        if new_src in ("EXT", "BUS", "HOLD"):
+            hw_del = max(0.0, self._sw_trig_delay) if new_det != "NORMAL" else self._sw_trig_delay
+            self.write(f"TRIG:DEL {self._params['trig.delay'].to_scpi(hw_del)}")
         if new_src == "EXT":
             self.write(f"TRIG:SLOP {self._sw_trig_slope}")
-            self.write(f"TRIG:DEL {self._params['trig.delay'].to_scpi(self._sw_trig_delay)}")
             self.write(f"TRIG:HOLD {self._params['trig.holdoff'].to_scpi(self._sw_trig_holdoff)}")
             self.write(f"SWE1:OFFS:TIME {self._params['gate.start'].to_scpi(self._sw_gate_start)}")
             self.write(f"SWE1:TIME {self._params['gate.length'].to_scpi(self._sw_gate_length)}")
         if new_det == "NORMAL":
-            self.write("INIT:CONT OFF")
+            user_t = float(self._user_trace_time or 100e-6)
             if self._user_tracing:
-                if new_src == "IMM":
-                    self.write("TRIG:SOUR BUS")
                 self.write("TRAC:STAT ON")
-                user_t = float(self._values.get("trace.time") or 100e-6)
                 self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
                 self._hw_trace_time = user_t
                 self.write(f"SENS:TRAC:OFFS:TIME {self._params['trace.offset'].to_scpi(self._sw_trace_offset)}")
             else:
-                user_t = float(self._values.get("trace.time") or 100e-6)
                 if abs(self._hw_trace_time - user_t) > 1e-12:
                     self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
                     self._hw_trace_time = user_t
-                self.write("TRAC:STAT OFF")
+                if not trace_already_off:
+                    self.write("TRAC:STAT OFF")
 
-    def _sync_hw_trace_for_mode(self) -> None:
-        """Поддерживать аппаратные TRAC:STAT и SENS:TRAC:TIME для текущего режима."""
+    def _sync_hw_trace_for_mode(self, hw_src_ready: bool = False, trace_already_off: bool = False) -> None:
+        """Поддерживать аппаратные TRAC:STAT, SENS:TRAC:TIME и SENS:TRAC:OFFS:TIME для текущего режима."""
+        user_t = float(self._user_trace_time or 100e-6)
         if not self._normal:
-            self._hw_trace_time = float(self._values.get("trace.time") or 100e-6)
+            self._hw_trace_time = user_t
             return
         if self._sw_level:
             self._enter_sw_level_hw()
-        else:
+            return
+        if not hw_src_ready:
             self.write("INIT:CONT OFF")
-            if self._user_tracing:
-                if self._free_run:
-                    self.write("TRIG:SOUR BUS")
-                self.write("TRAC:STAT ON")
-                user_t = float(self._values.get("trace.time") or 100e-6)
-                if abs(self._hw_trace_time - user_t) > 1e-12:
-                    self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
-                    self._hw_trace_time = user_t
-            else:
+        if self._user_tracing:
+            if self._free_run and not hw_src_ready:
+                self.write("TRIG:SOUR BUS")
+            self.write("TRAC:STAT ON")
+            if abs(self._hw_trace_time - user_t) > 1e-12:
+                self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
+                self._hw_trace_time = user_t
+            self.write(f"SENS:TRAC:OFFS:TIME {self._params['trace.offset'].to_scpi(self._sw_trace_offset)}")
+        else:
+            if not trace_already_off:
                 self.write("TRAC:STAT OFF")
-                user_t = float(self._values.get("trace.time") or 100e-6)
-                if abs(self._hw_trace_time - user_t) > 1e-12:
-                    self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
-                    self._hw_trace_time = user_t
-                if self._free_run:
-                    self.write("TRIG:SOUR IMM")
+            if abs(self._hw_trace_time - user_t) > 1e-12:
+                self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
+                self._hw_trace_time = user_t
+            if self._free_run and not hw_src_ready:
+                self.write("TRIG:SOUR IMM")
 
     def _clear_sw_avg(self) -> None:
         """Сбросить накопленные буферы скользящего окна программного усреднения."""
@@ -424,50 +438,105 @@ class KeysightU2021XA(VISAInstrument):
         self._sw_avg_peak = deque(self._sw_avg_peak, maxlen=n)
         self._sw_avg_traces = deque(self._sw_avg_traces, maxlen=n)
 
+    @staticmethod
+    def _dbm_to_mw(dbm: float) -> float | None:
+        """Безопасный перевод дБм -> мВт без OverflowError на аномальных значениях."""
+        if not isinstance(dbm, (int, float)) or isinstance(dbm, bool) or not math.isfinite(dbm) or abs(dbm) > 300.0:
+            return None
+        return 10.0 ** (float(dbm) / 10.0)
+
+    @staticmethod
+    def _resample_trace_row(xs: list[float], row: list[float], target_x: list[float]) -> list[float]:
+        """Линейная интерполяция строки мощностей (мВт) с равномерной сетки xs на сетку target_x."""
+        n = len(xs)
+        if n == 0:
+            return [math.nan] * len(target_x)
+        if n == len(target_x) and abs(xs[0] - target_x[0]) <= 1e-12 and abs(xs[-1] - target_x[-1]) <= 1e-12:
+            return row
+        if n == 1:
+            return [row[0] if abs(x - xs[0]) <= 1e-12 else math.nan for x in target_x]
+        x0, x1 = xs[0], xs[-1]
+        dt = (x1 - x0) / (n - 1)
+        if dt <= 0.0:
+            return [math.nan] * len(target_x)
+        out: list[float] = []
+        for x in target_x:
+            if x < x0 - 1e-12 or x > x1 + 1e-12:
+                out.append(math.nan)
+                continue
+            pos = (x - x0) / dt
+            i0 = min(max(0, int(math.floor(pos))), n - 1)
+            i1 = min(i0 + 1, n - 1)
+            frac = min(1.0, max(0.0, pos - i0))
+            v0, v1 = row[i0], row[i1]
+            if math.isfinite(v0) and math.isfinite(v1):
+                out.append(v0 + frac * (v1 - v0))
+            elif math.isfinite(v0) and frac <= 0.5:
+                out.append(v0)
+            elif math.isfinite(v1) and frac >= 0.5:
+                out.append(v1)
+            else:
+                out.append(math.nan)
+        return out
+
     def _apply_sw_avg(self, out: dict[str, Any]) -> None:
         """Применить программное скользящее усреднение по последним N замерам в линейных мВт.
         Пока накоплено k < N точек, каждый замер входит с весом 1/k; после заполнения — ровно 1/N."""
         if not self._sw_avg_state:
             return
-        p_val = out.get("meas.power")
-        if isinstance(p_val, (int, float)) and math.isfinite(p_val):
-            self._sw_avg_power.append(10.0 ** (float(p_val) / 10.0))
+        p_mw = self._dbm_to_mw(out.get("meas.power"))
+        if p_mw is not None:
+            self._sw_avg_power.append(p_mw)
             avg_mw = sum(self._sw_avg_power) / len(self._sw_avg_power)
             out["meas.power"] = self._clean_reading(10.0 * math.log10(max(avg_mw, 1e-30)))
-        pk_val = out.get("meas.peak")
-        if isinstance(pk_val, (int, float)) and math.isfinite(pk_val):
-            self._sw_avg_peak.append(10.0 ** (float(pk_val) / 10.0))
-            pk_mw = sum(self._sw_avg_peak) / len(self._sw_avg_peak)
-            out["meas.peak"] = self._clean_reading(10.0 * math.log10(max(pk_mw, 1e-30)))
+        pk_mw = self._dbm_to_mw(out.get("meas.peak"))
+        if pk_mw is not None:
+            if len(self._sw_avg_peak) + 1 != len(self._sw_avg_power) and self._sw_avg_power:
+                self._sw_avg_peak.clear()
+            self._sw_avg_peak.append(pk_mw)
+            mean_pk_mw = sum(self._sw_avg_peak) / len(self._sw_avg_peak)
+            out["meas.peak"] = self._clean_reading(10.0 * math.log10(max(mean_pk_mw, 1e-30)))
+        elif out.get("meas.peak") is None and self._sw_avg_peak:
+            self._sw_avg_peak.clear()
         if out.get("meas.power") is not None and out.get("meas.peak") is not None:
             out["meas.ptav"] = self._clean_reading(float(out["meas.peak"]) - float(out["meas.power"]))
         if self._sw_avg_trace:
             tr = out.get("trace")
-            if isinstance(tr, Trace) and len(tr.y) > 0:
-                mw_row = [10.0 ** (v / 10.0) if math.isfinite(v) else math.nan for v in tr.y]
-                if self._sw_avg_traces and len(self._sw_avg_traces[0]) != len(mw_row):
-                    self._sw_avg_traces.clear()
-                self._sw_avg_traces.append(mw_row)
+            # В LEVEL усредняем только синхронизированные кадры (где найден фронт)
+            if isinstance(tr, Trace) and len(tr.y) > 0 and (not self._sw_level or out.get("meas.power") is not None):
+                target_x = list(tr.x)
+                mw_row = [v if (v := self._dbm_to_mw(y)) is not None else math.nan for y in tr.y]
+                self._sw_avg_traces.append((target_x, mw_row))
+                aligned_rows = [self._resample_trace_row(xs, row, target_x) for xs, row in self._sw_avg_traces]
                 n_pts = len(mw_row)
                 avg_y: list[float] = []
-                bufs = self._sw_avg_traces
                 for i in range(n_pts):
                     s_mw = 0.0
                     cnt = 0
-                    for row in bufs:
+                    for row in aligned_rows:
                         v = row[i]
                         if math.isfinite(v):
                             s_mw += v
                             cnt += 1
                     avg_y.append(10.0 * math.log10(max(s_mw / cnt, 1e-30)) if cnt > 0 else math.nan)
-                out["trace"] = Trace(list(tr.x), avg_y, x_unit=tr.x_unit, y_unit=tr.y_unit, name=tr.name, meta=tr.meta)
+                out["trace"] = Trace(target_x, avg_y, x_unit=tr.x_unit, y_unit=tr.y_unit, name=tr.name, meta=tr.meta)
 
     def _clear_results(self) -> None:
         """Сбросить устаревшие результаты измерения и уведомить GUI (до нового запуска - пусто)."""
+        self._sw_level_misses = 0
         self._results = dict.fromkeys(RESULT_KEYS)
         for k in RESULT_KEYS:
             if self._values.get(k) is not None:
                 self._publish(k, None)
+
+    def _clamp_trig_level_to_bounds(self) -> None:
+        """Удержать trig.level внутри допустимого диапазона датчика [-40..+20] + offset."""
+        lo, hi = self._trig_level_bounds()
+        clamped = min(max(self._sw_trig_level, lo), hi)
+        if abs(clamped - self._sw_trig_level) > 1e-9:
+            self._sw_trig_level = clamped
+            if "trig.level" in self._values:
+                self._publish("trig.level", clamped)
 
     def _flush_pending(self) -> None:
         if self._state is not ConnectionState.CONNECTED or not self._pending:
@@ -511,11 +580,13 @@ class KeysightU2021XA(VISAInstrument):
         key = spec.key
         if key == "offset":
             self._offset = float(value)
+            self._clamp_trig_level_to_bounds()
             if self._sw_avg_state and self._sw_avg_reset_on_change:
                 self._clear_sw_avg()
             return
         if key == "offset.state":
             self._offset_state = bool(value)
+            self._clamp_trig_level_to_bounds()
             if self._sw_avg_state and self._sw_avg_reset_on_change:
                 self._clear_sw_avg()
             return
@@ -554,13 +625,18 @@ class KeysightU2021XA(VISAInstrument):
                 self._sw_avg_state = on
                 self._clear_sw_avg()
                 if on:
-                    # Аппаратное усреднение на датчике ставим ровно в 1
-                    self.write("AVER:COUN:AUTO OFF")
-                    self.write("AVER:COUN 1")
-                    self._values["avg.auto"] = False
-                    self._values["avg.count"] = 1
+                    # Аппаратное усреднение на датчике ставим ровно в 1 (сохраняя прежние настройки)
+                    self._force_hw_avg_one()
                     self._publish("avg.auto", False)
                     self._publish("avg.count", 1)
+                else:
+                    if not self._sw_level:
+                        self._restore_hw_avg(publish=True)
+                    elif self._saved_hw_avg is not None:
+                        av_state, av_auto, av_count = self._saved_hw_avg
+                        self._publish("avg.state", av_state)
+                        self._publish("avg.auto", av_auto)
+                        self._publish("avg.count", av_count)
             elif key == "trig.level":
                 self._sw_trig_level = float(value)
                 self._sw_trig_level_auto = False
@@ -571,43 +647,52 @@ class KeysightU2021XA(VISAInstrument):
                 if self._values.get("trig.source") == "EXT":
                     super().write_param(spec, value)
             elif key == "trig.delay":
-                self._sw_trig_delay = float(value)
-                if self._values.get("trig.source") == "EXT":
-                    super().write_param(spec, value)
+                val = float(value)
+                self._sw_trig_delay = val
+                if self._hw_delay_active:
+                    hw_val = max(0.0, val) if not self._normal else val
+                    super().write_param(spec, hw_val)
                 elif self._sw_level:
-                    self._sync_hw_trace_for_mode()
+                    self._update_sw_level_trace_time()
             elif key == "trig.holdoff":
                 self._sw_trig_holdoff = float(value)
                 if self._values.get("trig.source") == "EXT":
                     super().write_param(spec, value)
             elif key == "gate.start":
                 self._sw_gate_start = float(value)
-                self._user_gate_set = True
+                self._user_gate_set = self._sw_gate_length > 0.0
                 if not self._sw_level:
                     super().write_param(spec, value)
                 else:
-                    self._sync_hw_trace_for_mode()
+                    self._update_sw_level_trace_time()
             elif key == "gate.length":
                 self._sw_gate_length = float(value)
                 self._user_gate_set = self._sw_gate_length > 0.0
                 if not self._sw_level:
                     super().write_param(spec, value)
                 else:
-                    self._sync_hw_trace_for_mode()
+                    self._update_sw_level_trace_time()
             elif key == "trace.offset":
                 self._sw_trace_offset = float(value)
-                if not self._sw_level:
+                if self._normal and not self._sw_level:
                     super().write_param(spec, value)
             elif key == "trace.time":
-                self._values["trace.time"] = float(value)
+                val = float(value)
+                self._user_trace_time = val
+                self._user_trace_time_known = True
                 if self._sw_level:
                     self._sw_level_trace_time_override = True
-                    self._sync_hw_trace_for_mode()
-                else:
+                    self._update_sw_level_trace_time()
+                elif self._normal:
+                    super().write_param(spec, val)
+                    self._hw_trace_time = val
+            elif key == "video_bw":
+                self._sw_video_bw = str(value)
+                if self._normal:
                     super().write_param(spec, value)
-                    self._hw_trace_time = float(value)
-            elif key in ("avg.state", "avg.auto", "avg.count") and self._sw_level:
-                # В программном LEVEL аппаратное усреднение держим выключенным; запоминаем для возврата в FREE/EXT
+            elif key in ("avg.state", "avg.auto", "avg.count") and (self._sw_level or self._sw_avg_state):
+                # В LEVEL и при активном SAVG аппаратное усреднение фиксируется в 1; запоминаем для восстановления
+                self._save_hw_avg_once()
                 st, au, cnt = self._saved_hw_avg or (True, True, 4)
                 if key == "avg.state":
                     st = bool(value)
@@ -637,6 +722,8 @@ class KeysightU2021XA(VISAInstrument):
             if on and not self._normal:
                 self._change_mode(self._params["detector"], "NORMAL", rearm=False)
                 self._publish("detector", "NORMAL")
+                self._values["trace.state"] = True
+                return
             self.write("INIT:CONT OFF")
             self._abort()
             hw_on = bool(on) or self._sw_level
@@ -645,7 +732,7 @@ class KeysightU2021XA(VISAInstrument):
             super().write_param(self._params["trace.state"], hw_on)
             self._values["trace.state"] = bool(on)
             if hw_on and not self._sw_level:
-                user_t = float(self._values.get("trace.time") or 100e-6)
+                user_t = float(self._user_trace_time or 100e-6)
                 self.write(f"SENS:TRAC:TIME {self._params['trace.time'].to_scpi(user_t)}")
                 self._hw_trace_time = user_t
                 self.write(f"SENS:TRAC:OFFS:TIME {self._params['trace.offset'].to_scpi(self._sw_trace_offset)}")
@@ -672,6 +759,7 @@ class KeysightU2021XA(VISAInstrument):
         hw_new_src = "BUS" if (new_src == "INT" or (new_src == "IMM" and self._user_tracing and new_det == "NORMAL")) else new_src
         leaving_sw_level = (src == "INT" and new_src != "INT")
         want_hw_trace = (new_det == "NORMAL") and (new_src == "INT" or self._user_tracing)
+        trace_turned_off = False
         try:
             self.write("INIT:CONT OFF")
             self.write("ABOR")
@@ -679,28 +767,35 @@ class KeysightU2021XA(VISAInstrument):
                 self._configure_feeds(det, new_src)  # снять строб, пока источник ещё EXT
             if not want_hw_trace and (self._user_tracing or src == "INT"):
                 self.write("TRAC:STAT OFF")          # выключить трассу ДО смены DET/TRIG:SOUR IMM
+                trace_turned_off = True
             if new_det == "AVERAGE":
                 self._user_tracing = False
                 self._values["trace.state"] = False
                 self._publish("trace.state", False)
+                if det == "NORMAL" and self._sw_video_bw != "OFF":
+                    self.write("BAND:VID OFF")       # выключить видеополосу ДО перехода в AVER (-221)
             if new_det != det:
                 self.write(f"DET:FUNC {'NORM' if new_det == 'NORMAL' else 'AVER'}")
+                if new_det == "NORMAL" and self._sw_video_bw != "OFF":
+                    self.write(f"BAND:VID {self._params['video_bw'].to_scpi(self._sw_video_bw)}")
             self.write(f"TRIG:SOUR {hw_new_src}")
             self._values["detector"], self._values["trig.source"] = new_det, new_src
             self._configure_feeds(new_det, new_src)
             if new_src == "INT":
                 self._enter_sw_level_hw()
             elif leaving_sw_level:
-                self._leave_sw_level_hw(new_det, new_src)
+                self._leave_sw_level_hw(new_det, new_src, trace_already_off=trace_turned_off)
             else:
+                if new_src in ("EXT", "BUS", "HOLD"):
+                    hw_del = max(0.0, self._sw_trig_delay) if new_det != "NORMAL" else self._sw_trig_delay
+                    self.write(f"TRIG:DEL {self._params['trig.delay'].to_scpi(hw_del)}")
                 if new_src == "EXT":
                     self.write(f"TRIG:SLOP {self._sw_trig_slope}")
-                    self.write(f"TRIG:DEL {self._params['trig.delay'].to_scpi(self._sw_trig_delay)}")
                     self.write(f"TRIG:HOLD {self._params['trig.holdoff'].to_scpi(self._sw_trig_holdoff)}")
                     self.write(f"SWE1:OFFS:TIME {self._params['gate.start'].to_scpi(self._sw_gate_start)}")
                     self.write(f"SWE1:TIME {self._params['gate.length'].to_scpi(self._sw_gate_length)}")
                 if new_det == "NORMAL":
-                    self._sync_hw_trace_for_mode()
+                    self._sync_hw_trace_for_mode(hw_src_ready=True, trace_already_off=trace_turned_off)
             if self._sw_avg_state and self._sw_avg_reset_on_change:
                 self._clear_sw_avg()
             self._clear_results()
@@ -741,7 +836,7 @@ class KeysightU2021XA(VISAInstrument):
                 self._sw_trig_slope = super().read_param_raw(spec)
             return self._sw_trig_slope
         if spec.key == "trig.delay":
-            if not self._sw_level:
+            if self._hw_delay_active:
                 self._sw_trig_delay = float(super().read_param_raw(spec))
             return self._sw_trig_delay
         if spec.key == "trig.holdoff":
@@ -763,21 +858,38 @@ class KeysightU2021XA(VISAInstrument):
             return self._user_tracing
         if spec.key == "trace.time":
             if not self._normal:
-                return None
-            hw_t = super().read_param_raw(spec)
-            self._hw_trace_time = float(hw_t)
+                return self._user_trace_time
+            hw_t = float(super().read_param_raw(spec))
+            self._hw_trace_time = hw_t
             if self._sw_level and not self._sw_level_trace_time_override:
-                return float(self._values.get("trace.time") or 100e-6)
+                if not self._user_trace_time_known:
+                    self._user_trace_time = hw_t
+                    self._user_trace_time_known = True
+                return self._user_trace_time
+            self._user_trace_time = hw_t
+            self._user_trace_time_known = True
             return hw_t
         if spec.key == "trace.offset":
             if not self._normal:
-                return None
+                return self._sw_trace_offset
             if not self._sw_level:
                 self._sw_trace_offset = float(super().read_param_raw(spec))
             return self._sw_trace_offset
-        if spec.key in ("avg.state", "avg.auto", "avg.count") and self._sw_level and self._saved_hw_avg is not None:
-            idx = {"avg.state": 0, "avg.auto": 1, "avg.count": 2}[spec.key]
-            return self._saved_hw_avg[idx]
+        if spec.key == "video_bw":
+            if self._normal:
+                self._sw_video_bw = super().read_param_raw(spec)
+            return self._sw_video_bw
+        if spec.key in ("avg.state", "avg.auto", "avg.count"):
+            if self._sw_avg_state:
+                if spec.key == "avg.auto":
+                    return False
+                if spec.key == "avg.count":
+                    return 1
+                if self._saved_hw_avg is not None:
+                    return self._saved_hw_avg[0]
+            elif self._sw_level and self._saved_hw_avg is not None:
+                idx = {"avg.state": 0, "avg.auto": 1, "avg.count": 2}[spec.key]
+                return self._saved_hw_avg[idx]
         return super().read_param_raw(spec)
 
     def read_group(self, group: str) -> dict[str, Any]:
@@ -786,10 +898,16 @@ class KeysightU2021XA(VISAInstrument):
         return dict(self._results)
 
     def _sync_all(self) -> None:
-        super()._sync_all()
+        was_single_armed = (not self._continuous) and self._armed
+        self._read_keys(list(self._params))
         if self._sw_level:
             self._enter_sw_level_hw()
-        self._apply_run_mode()
+        if was_single_armed:
+            self._sync_poll_timer()
+        else:
+            self._apply_run_mode()
+        self._check_errors(context="sync")
+        self.sync_done.emit()
 
     # ------------------------------------------------------ цикл измерения
     def _apply_run_mode(self) -> None:
@@ -885,13 +1003,18 @@ class KeysightU2021XA(VISAInstrument):
         out: dict[str, Any] = dict.fromkeys(RESULT_KEYS)
         n = len(y)
         start = float(self._sw_trace_offset)
-        cap_len = float(self._hw_trace_time or self._values.get("trace.time") or 100e-6)
+        cap_len = float(self._hw_trace_time or self._user_trace_time or 100e-6)
         dt = cap_len / (n - 1) if n > 1 else 0.0
-        ts_raw = [start + i * dt for i in range(n)]
+        ts_raw = [i * dt for i in range(n)]
+        delay = float(self._sw_trig_delay)
+        holdoff = max(0.0, float(self._sw_trig_holdoff))
+        g_start = float(self._sw_gate_start)
+        g_len = max(0.0, float(self._sw_gate_length))
+        use_gate = self._user_gate_set and g_len > 0.0
         meta = {
             "trigger": "INT",
-            "delay": self._sw_trig_delay,
-            "gate": (self._sw_gate_start, self._sw_gate_length),
+            "delay": delay,
+            "gate": (g_start, g_len) if use_gate else None,
         }
 
         finite = [v for v in y if math.isfinite(v)]
@@ -899,10 +1022,10 @@ class KeysightU2021XA(VISAInstrument):
             out["trace"] = Trace.linear(start, start + cap_len, y, x_unit="s", y_unit="dBm", name="trace", meta=meta)
             return out, None
 
+        y_min, y_max = min(finite), max(finite)
         off = self._active_offset()
         detected_auto_lvl: float | None = None
         if self._sw_trig_level_auto:
-            y_min, y_max = min(finite), max(finite)
             floor_dbm = -40.0 + off
             if y_max < floor_dbm or (y_max - y_min) < 1.0:
                 out["trace"] = Trace.linear(start, start + cap_len, y, x_unit="s", y_unit="dBm", name="trace", meta=meta)
@@ -913,52 +1036,74 @@ class KeysightU2021XA(VISAInstrument):
         else:
             lvl = self._sw_trig_level
 
+        # Адаптивный гистерезис подавляет дребезг на шуме, не мешая пересечению вблизи верха/низа сигнала
+        hyst = min(0.5, 0.25 * max(0.0, y_max - lvl), 0.25 * max(0.0, lvl - y_min))
         slope = self._sw_trig_slope
         crossings: list[tuple[int, float]] = []
+        edge_armed = math.isfinite(y[0]) and ((y[0] > lvl) if slope == "NEG" else (y[0] < lvl))
         for i in range(1, n):
             y0, y1 = y[i - 1], y[i]
             if not (math.isfinite(y0) and math.isfinite(y1)):
                 continue
             if slope == "NEG":
-                if y0 > lvl >= y1:
-                    crossings.append((i, 0.5 * (ts_raw[i - 1] + ts_raw[i])))
+                if not edge_armed and y0 >= lvl + hyst:
+                    edge_armed = True
+                if edge_armed and y0 > lvl >= y1:
+                    frac = (y0 - lvl) / (y0 - y1) if y0 != y1 else 0.5
+                    tc = ts_raw[i - 1] + frac * dt
+                    if not crossings or (tc - crossings[-1][1]) >= holdoff:
+                        crossings.append((i, tc))
+                    edge_armed = False
             else:
-                if y0 < lvl <= y1:
-                    crossings.append((i, 0.5 * (ts_raw[i - 1] + ts_raw[i])))
+                if not edge_armed and y0 <= lvl - hyst:
+                    edge_armed = True
+                if edge_armed and y0 < lvl <= y1:
+                    frac = (lvl - y0) / (y1 - y0) if y1 != y0 else 0.5
+                    tc = ts_raw[i - 1] + frac * dt
+                    if not crossings or (tc - crossings[-1][1]) >= holdoff:
+                        crossings.append((i, tc))
+                    edge_armed = False
 
-        # Если импульс уже был в высоком уровне в точке i = 0, но спадает внутри окна (т.е. это импульс, а не CW)
-        if not crossings and slope != "NEG" and math.isfinite(y[0]) and y[0] >= lvl and any(v < lvl for v in finite):
+        # Фоллбэк i == 0 допускаем только БЕЗ строба (use_gate=False): при активном стробе фаза фронта должна быть известна точно
+        if not crossings and not use_gate and slope != "NEG" and math.isfinite(y[0]) and y[0] >= lvl and any(v < lvl for v in finite):
             crossings.append((0, ts_raw[0]))
 
         if not crossings:
             out["trace"] = Trace.linear(start, start + cap_len, y, x_unit="s", y_unit="dBm", name="trace", meta=meta)
             return out, None
 
-        delay = float(self._sw_trig_delay)
-        g_start = float(self._sw_gate_start)
-        g_len = max(0.0, float(self._sw_gate_length))
-        use_gate = self._user_gate_set and g_len > 0.0
-        win_rel_end = delay + g_start + (g_len if use_gate else 0.0)
+        chosen: tuple[int, float] | None = None
+        if use_gate:
+            win_rel_start = delay + g_start
+            win_rel_end = win_rel_start + g_len
+            for idx_c, tc in crossings:
+                if tc + win_rel_start >= ts_raw[0] - 1e-12 and tc + win_rel_end <= ts_raw[-1] + 1e-12:
+                    chosen = (idx_c, tc)
+                    break
+        else:
+            chosen = crossings[0]
 
-        chosen_idx, t_trig = crossings[0]
-        for idx_c, tc in crossings:
-            if tc + delay + g_start >= ts_raw[0] and tc + win_rel_end <= ts_raw[-1]:
-                chosen_idx, t_trig = idx_c, tc
-                break
+        if chosen is None:
+            # Фронт есть, но строб не помещается целиком в окно захвата — показываем выровненную трассу без искажённого замера
+            t_ref = crossings[0][1] + delay
+            x_aligned = [t - t_ref for t in ts_raw]
+            out["trace"] = Trace(x_aligned, y, x_unit="s", y_unit="dBm", name="trace", meta=meta)
+            return out, detected_auto_lvl
 
-        mw = [10.0 ** (v / 10.0) if math.isfinite(v) else math.nan for v in y]
+        chosen_idx, t_trig = chosen
+        mw = [v if (v := self._dbm_to_mw(val)) is not None else math.nan for val in y]
         if use_gate:
             w0 = t_trig + delay + g_start
             w1 = w0 + g_len
             res = self._integrate_window_mw(ts_raw, mw, w0, w1)
         else:
-            # Без явного строба (или GLEN = 0) усредняем саму полку импульса от найденного фронта
+            # Без явного строба (или GLEN = 0) усредняем саму полку импульса от найденного фронта (с гистерезисом)
             j = chosen_idx
             if slope == "NEG":
-                while j < n and math.isfinite(y[j]) and y[j] <= lvl:
+                while j < n and math.isfinite(y[j]) and y[j] <= lvl + hyst:
                     j += 1
             else:
-                while j < n and math.isfinite(y[j]) and y[j] >= lvl:
+                while j < n and math.isfinite(y[j]) and y[j] >= lvl - hyst:
                     j += 1
             seg = [mw[k] for k in range(chosen_idx, max(chosen_idx + 1, j)) if math.isfinite(mw[k])]
             if len(seg) >= 4:
@@ -974,8 +1119,9 @@ class KeysightU2021XA(VISAInstrument):
             if out["meas.power"] is not None and out["meas.peak"] is not None:
                 out["meas.ptav"] = self._clean_reading(p_peak - p_avg)
 
-        # Выравниваем трассу так, чтобы фронт запуска стоял в t = 0 (с учётом trace.offset)
-        x_aligned = [t - t_trig + start for t in ts_raw]
+        # Выравниваем трассу так, чтобы задержанный запуск (t_trig + delay) стоял ровно в t = 0 (как у строба на TracePlot)
+        t_ref = t_trig + delay
+        x_aligned = [t - t_ref for t in ts_raw]
         out["trace"] = Trace(x_aligned, y, x_unit="s", y_unit="dBm", name="trace", meta=meta)
         return out, detected_auto_lvl
 
@@ -990,10 +1136,22 @@ class KeysightU2021XA(VISAInstrument):
             raw = self.query_float_block(f"TRAC:DATA? {TRACE_RES}")
             y = [(v + off) if (math.isfinite(v) and abs(v) < 9.9e36) else math.nan for v in raw] if raw else []
             out, auto_lvl = self._process_sw_level(y) if y else (dict.fromkeys(RESULT_KEYS), None)
-            self._apply_sw_avg(out)
-            self._results = out
-            for k, v in out.items():
-                self._publish(k, v)
+            if out.get("meas.power") is not None:
+                self._sw_level_misses = 0
+                self._apply_sw_avg(out)
+                self._results = out
+                for k, v in out.items():
+                    self._publish(k, v)
+            else:
+                self._sw_level_misses += 1
+                if self._results.get("meas.power") is not None and self._sw_level_misses <= SW_LEVEL_HOLD_MISSES:
+                    # Пропущен единичный импульс (низкая PRF): удерживаем прошлые скаляры, обновляем только трассу
+                    self._results["trace"] = out["trace"]
+                    self._publish("trace", out["trace"])
+                else:
+                    self._results = out
+                    for k, v in out.items():
+                        self._publish(k, v)
             if auto_lvl is not None:
                 self._sw_trig_level = auto_lvl
                 if not self._params["trig.level"].same(auto_lvl, self._values.get("trig.level")):
@@ -1021,7 +1179,7 @@ class KeysightU2021XA(VISAInstrument):
             return None
         y = [(v + offset_db) if (math.isfinite(v) and abs(v) < 9.9e36) else math.nan for v in y]
         start = float(self._sw_trace_offset)
-        length = float(self._values.get("trace.time") or 100e-6)
+        length = float(self._user_trace_time or 100e-6)
         meta = {"trigger": self._values.get("trig.source"), "delay": self._sw_trig_delay,
                 "gate": (self._sw_gate_start, self._sw_gate_length)}
         return Trace.linear(start, start + length, y, x_unit="s", y_unit="dBm", name="trace", meta=meta)
@@ -1033,16 +1191,21 @@ class KeysightU2021XA(VISAInstrument):
             self._opc_pending = False
             self.opc_latched = False
             self._arm()
+            self._resync_rearmed = True
             return
         super().after_resync(cleared)
 
     def after_poll_timeout(self) -> None:
         """Чтение результата прервал таймаут (обмен уже восстановлен): сбросить и взвести снова."""
+        if self._resync_rearmed:
+            self._resync_rearmed = False
+            return
         if self._continuous and not (self._free_run and not self._tracing):
             self._abort()
             self._arm()
 
     def poll(self) -> None:
+        self._resync_rearmed = False
         if self._free_run and self._continuous and not self._tracing:
             self._fetch()
             return
@@ -1052,12 +1215,9 @@ class KeysightU2021XA(VISAInstrument):
             if not self._opc_pending:
                 self.arm_opc("INIT", "*TRG")
             if self.opc_done():
-                self._set_armed(False)
-                try:
-                    self._fetch()
-                finally:
-                    if self._continuous and self._state is ConnectionState.CONNECTED:
-                        self._set_armed(True)
+                if not self._continuous:
+                    self._set_armed(False)
+                self._fetch()
             return
         if self.opc_done():
             self._set_armed(False)
@@ -1070,23 +1230,38 @@ class KeysightU2021XA(VISAInstrument):
             if self._continuous and self._state is ConnectionState.CONNECTED:
                 self._arm()
 
+    def _single_timeout_ms(self) -> int:
+        """Запас таймаута для синхронного *OPC? в действии single с учётом длины трассы и усреднения."""
+        hw_avg = 1 if (self._sw_level or self._sw_avg_state) else max(1, int(self._values.get("avg.count") or 1))
+        cap_s = self._hw_trace_time if self._uses_bus_trace else 0.02
+        est_ms = int((cap_s * hw_avg * 2.0 + 2.0) * 1000)
+        return min(CAL_TIMEOUT_MS, max(self.transport.timeout_ms, est_ms))
+
     def run_custom_action(self, name: str, args: tuple) -> Any:
         if name == "single":
             self._continuous = False
             self._publish("meas.continuous", False)
             self._abort()
             self.write("INIT:CONT OFF")
-            if self._uses_bus_trace:                # LEVEL или FREE+TRAC: программный BUS-триггер
+            if self._uses_bus_trace or self._free_run:
                 if self._sw_level:
                     self._clear_results()
-                self.write("INIT")
-                self.write("*TRG")
-                self.query("*OPC?")
-                self._fetch()
-            elif self._free_run:                    # IMM без трассы: захват сразу
-                self.write("INIT")
-                self.query("*OPC?")
-                self._fetch()
+                old = self.transport.timeout_ms
+                need = self._single_timeout_ms()
+                if need > old:
+                    self.transport.timeout_ms = need
+                try:
+                    self.write("INIT")
+                    if self._uses_bus_trace:        # LEVEL или FREE+TRAC: программный BUS-триггер
+                        self.write("*TRG")
+                    self.query("*OPC?")
+                    self._fetch()
+                finally:
+                    if need > old:
+                        try:
+                            self.transport.timeout_ms = old
+                        except Exception:  # noqa: BLE001 - не маскировать исходную ошибку связи
+                            pass
             else:
                 self._clear_results()
                 self._arm()
@@ -1126,12 +1301,18 @@ class KeysightU2021XA(VISAInstrument):
             self._clear_sw_avg()
             old = self.transport.timeout_ms
             self.transport.timeout_ms = CAL_TIMEOUT_MS
+            ok = False
             try:
                 self.write("CAL:ZERO:AUTO ONCE" if name == "zero" else "CAL:AUTO ONCE")
                 self.query("*OPC?")
+                ok = True
             finally:
-                self.transport.timeout_ms = old
-                self._apply_run_mode()
+                try:
+                    self.transport.timeout_ms = old
+                except Exception:  # noqa: BLE001 - не маскировать исходную ошибку связи
+                    pass
+                if ok and self._state is ConnectionState.CONNECTED and not self._stopping:
+                    self._apply_run_mode()
             return None
         if name == "reset":
             self._abort()

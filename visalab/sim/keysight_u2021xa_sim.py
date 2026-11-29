@@ -33,21 +33,29 @@ def _db(mw: float) -> float:
 class KeysightU2021XASim(SimInstrument):
     IDN = "Keysight Technologies,U2021XA,MY00000001,A1.03.05"
 
-    def __init__(self, trig_level_includes_offset: bool = False):
-        """``trig_level_includes_offset=True`` — прошивка сама сдвигает TRIG:LEV и его MIN/MAX на CORR:GAIN2."""
+    def __init__(self, trig_level_includes_offset: bool = False, bus_phase_s: float = 0.0,
+                 bus_opc_polls: int = 0):
+        """``trig_level_includes_offset=True`` — прошивка сама сдвигает TRIG:LEV и его MIN/MAX на CORR:GAIN2;
+        ``bus_phase_s`` — фазовый сдвиг захвата в режиме BUS (моделирует случайную фазу импульсов);
+        ``bus_opc_polls`` — сколько чтений *ESR? длится измерение после *TRG (0 — мгновенно)."""
         self.trig_level_includes_offset = bool(trig_level_includes_offset)
+        self.bus_phase_s = float(bus_phase_s)
+        self.bus_opc_polls = max(0, int(bus_opc_polls))
         super().__init__()
 
     def reset(self) -> None:
         self.cfg = {"freq": 50e6, "det": "NORM", "vid": "OFF", "aver": True, "coun": 4, "coun_auto": True,
                     "gain2": 0.0, "gain2_stat": False, "src": "IMM", "lev": 0.0, "lev_auto": True,
                     "slop": "POS", "del": 0.0, "hold": 1e-6, "offs": 0.0, "swe": 100e-6, "cont": False,
-                    "trac": False, "trac_time": 100e-6, "trac_offs": 0.0, "trac_unit": "DBM"}
+                    "trac": False, "trac_time": 100e-6, "trac_offs": 0.0, "trac_unit": "DBM",
+                    "form": "ASC", "list_stat": False}
         self.units = {n: "DBM" for n in range(1, 5)}
         self.feeds = {n: "POW:AVER" for n in range(1, 5)}
         self.calc_gain_stat = {n: False for n in range(1, 5)}
+        self.calc_rel_stat = {n: False for n in range(1, 5)}
         self.measuring = False
         self.opc_pending = False
+        self._bus_polls_left = 0
         self.results: dict[int, float] | None = None
         self.trace: list[float] | None = None
         self.zeroed = self.calibrated = False
@@ -79,6 +87,8 @@ class KeysightU2021XASim(SimInstrument):
 
     def _trig_origin(self, triggered: bool) -> float:
         s, c = self.signal, self.cfg
+        if triggered and c["src"] == "BUS":
+            return self.bus_phase_s
         if triggered and c["src"] == "INT" and c["slop"] == "NEG" and s["width"] is not None:
             return float(s["width"])
         return 0.0
@@ -141,7 +151,15 @@ class KeysightU2021XASim(SimInstrument):
     # ------------------------------------------------------------ команды
     def _register_common(self) -> None:
         super()._register_common()
-        self._handlers = [h for h in self._handlers if h[0] not in ("*OPC", "*TRG")]
+        self._handlers = [h for h in self._handlers if h[0] not in ("*OPC", "*TRG", "*ESR")]
+
+        def esr_q(a, g):
+            if self.measuring and self._bus_polls_left > 0:
+                self._bus_polls_left -= 1
+                if self._bus_polls_left == 0:
+                    self._complete(triggered=True)
+            v, self.esr = self.esr, 0
+            return str(v)
 
         def opc(a, g):
             if self.measuring:
@@ -149,21 +167,36 @@ class KeysightU2021XASim(SimInstrument):
             else:
                 self.esr |= ESR_OPC
 
-        self.on("*OPC", opc, lambda a, g: "1")
+        def opc_q(a, g):
+            if self.measuring and self._bus_polls_left > 0:
+                self._bus_polls_left = 0
+                self._complete(triggered=True)
+            return "1"
+
+        self.on("*ESR", get=esr_q)
+        self.on("*OPC", opc, opc_q)
         self.on("*TRG", lambda a, g: self._bus_trigger())
 
     def _bus_trigger(self) -> None:
         if self.measuring and self.cfg["src"] == "BUS":
-            self._complete(triggered=True)
+            if self.bus_opc_polls > 0:
+                self._bus_polls_left = self.bus_opc_polls
+            else:
+                self._complete(triggered=True)
+
+    def _abort_cmd(self, a, g) -> None:
+        self.measuring = False
+        self.opc_pending = False
+        self._bus_polls_left = 0
 
     def register(self) -> None:
         self.on("SYSTem:ERRor", get=self._err)
         num = self._num
+        self.on("FORMat[:DATA]", self._form_set, lambda a, g: self.cfg["form"])
+        self.on("[SENSe[1]:]LIST:STATe", self._bool("list_stat"), self._get("list_stat"))
         self.on("[SENSe[1]:]FREQuency[:CW]", num("freq", 1e3, 1000e9), self._get("freq"))
         self.on("[SENSe[1]:]DETector:FUNCtion", self._det_set, lambda a, g: self.cfg["det"])
-        self.on("[SENSe[1]:]BANDwidth:VIDeo", self._enum("vid", {"OFF": "OFF", "LOW": "LOW", "MED": "MED",
-                                                                 "MEDIUM": "MED", "HIGH": "HIGH"}),
-                lambda a, g: self.cfg["vid"])
+        self.on("[SENSe[1]:]BANDwidth:VIDeo", self._vid_set, lambda a, g: self.cfg["vid"])
         self.on("[SENSe[1]:]AVERage:COUNt:AUTO", self._bool("coun_auto"), self._get("coun_auto"))
         self.on("[SENSe[1]:]AVERage:COUNt", self._count_set, lambda a, g: str(self.cfg["coun"]))
         self.on("[SENSe[1]:]AVERage[:STATe]", self._bool("aver"), self._get("aver"))
@@ -180,10 +213,12 @@ class KeysightU2021XASim(SimInstrument):
         self.on("TRIGger[:SEQuence[1]]:IMMediate", lambda a, g: self.measuring and self._complete(True))
         self.on("INITiate[1]:CONTinuous", self._cont_set, self._get("cont"))
         self.on("INITiate[1][:IMMediate]", self._init)
-        self.on("ABORt[1]", lambda a, g: setattr(self, "measuring", False))
+        self.on("ABORt[1]", self._abort_cmd)
         self.on("UNIT#:POWer", self._unit_set, lambda a, g: self.units[int(g[0])])
         self.on("CALCulate#:GAIN:STATe", self._calc_gain_stat_set,
                 lambda a, g: "1" if self.calc_gain_stat[int(g[0])] else "0")
+        self.on("CALCulate#:RELative:STATe", self._calc_rel_stat_set,
+                lambda a, g: "1" if self.calc_rel_stat[int(g[0])] else "0")
         self.on("CALCulate#:FEED[1]", self._feed_set, lambda a, g: f'"{self.feeds[int(g[0])]}"')
         self.on("FETCh#[:SCALar][:POWer:AC]", get=self._fetch)
         self.on("TRACe[1]:STATe", self._trac_set, self._get("trac"))
@@ -230,12 +265,31 @@ class KeysightU2021XASim(SimInstrument):
             self.cfg[k] = table[t]
         return fn
 
+    def _form_set(self, a, g):
+        head = a.strip().upper().split(",", 1)[0].strip()
+        if head in ("ASC", "ASCII"):
+            self.cfg["form"] = "ASC"
+        elif head == "REAL":
+            self.cfg["form"] = "REAL"
+        else:
+            raise SimError(-224, "Illegal parameter value", ESR_EXE)
+
+    def _vid_set(self, a, g):
+        t = a.strip().upper()
+        table = {"OFF": "OFF", "LOW": "LOW", "MED": "MED", "MEDIUM": "MED", "HIGH": "HIGH"}
+        if t not in table:
+            raise SimError(-224, "Illegal parameter value", ESR_EXE)
+        val = table[t]
+        if self.cfg["det"] == "AVER" and val != "OFF":
+            raise SimError(-221, "Settings conflict", ESR_EXE)
+        self.cfg["vid"] = val
+
     def _det_set(self, a, g):
         t = a.strip().upper()
         mode = {"NORM": "NORM", "NORMAL": "NORM", "AVER": "AVER", "AVERAGE": "AVER"}.get(t)
         if mode is None:
             raise SimError(-224, "Illegal parameter value", ESR_EXE)
-        if mode == "AVER" and self.cfg["src"] == "INT":
+        if mode == "AVER" and (self.cfg["src"] == "INT" or self.cfg["vid"] != "OFF"):
             raise SimError(-221, "Settings conflict", ESR_EXE)
         if mode == "AVER" and self.cfg["del"] < 0:
             self.cfg["del"] = 0.0
@@ -261,7 +315,7 @@ class KeysightU2021XASim(SimInstrument):
 
     def _del_set(self, a, g):
         val = self.num(a, -1, 1)
-        if self.cfg["src"] == "IMM":
+        if self.cfg["src"] == "IMM" or (self.cfg["det"] == "AVER" and val < 0):
             raise SimError(-221, "Settings conflict", ESR_EXE)
         self.cfg["del"] = val
 
@@ -272,6 +326,9 @@ class KeysightU2021XASim(SimInstrument):
 
     def _calc_gain_stat_set(self, a, g):
         self.calc_gain_stat[int(g[0])] = self.boolean(a)
+
+    def _calc_rel_stat_set(self, a, g):
+        self.calc_rel_stat[int(g[0])] = self.boolean(a)
 
     def _lev_offset(self) -> float:
         if self.trig_level_includes_offset and self.cfg["gain2_stat"]:
@@ -329,7 +386,7 @@ class KeysightU2021XASim(SimInstrument):
 
     def _trac_set(self, a, g):
         on = self.boolean(a)
-        if on and (self.cfg["det"] == "AVER" or self.cfg["cont"] or self.cfg["src"] == "IMM"):
+        if on and (self.cfg["det"] == "AVER" or self.cfg["cont"] or self.cfg["src"] == "IMM" or self.cfg["list_stat"]):
             raise SimError(-221, "Settings conflict", ESR_EXE)
         self.cfg["trac"] = on
         self.trace = None
@@ -343,7 +400,7 @@ class KeysightU2021XASim(SimInstrument):
             raise SimError(-221, "Settings conflict", ESR_EXE)
         if self.trace is None or self.measuring:
             raise SimError(-230, "Data corrupt or stale", ESR_EXE)
-        data = self.trace if n == len(self.trace) else self._trace(n)
+        data = self.trace if n == len(self.trace) else self._trace(n, triggered=self.cfg["src"] != "IMM")
         if self.cfg["trac_unit"] == "W":
             data = [10 ** ((v - 30) / 10) for v in data]
         return float_block(data)
@@ -352,7 +409,11 @@ class KeysightU2021XASim(SimInstrument):
         n = int(g[0])
         if self.cfg["cont"] and self.cfg["src"] == "IMM":
             r = self._compute(triggered=False)
-            return f"{r[self.feeds[n].split(':')[1].split()[0][:4]]:+.6E}"
-        if self.results is None or self.measuring:
-            raise SimError(-230, "Data corrupt or stale", ESR_EXE)
-        return f"{self.results[n]:+.6E}"
+            val = r[self.feeds[n].split(":")[1].split()[0][:4]]
+        else:
+            if self.results is None or self.measuring:
+                raise SimError(-230, "Data corrupt or stale", ESR_EXE)
+            val = self.results[n]
+        if self.cfg["form"] != "ASC":
+            return float_block([val])
+        return f"{val:+.6E}"
