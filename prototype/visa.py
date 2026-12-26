@@ -17,9 +17,9 @@ def number(value: float) -> float:
 
 def boolean(reply: str) -> bool:
     value = reply.strip().upper()
-    if value in ("1", "ON"):
+    if value in ("1", "+1", "ON"):
         return True
-    if value in ("0", "OFF"):
+    if value in ("0", "+0", "OFF"):
         return False
     raise DeviceError(f"Unexpected boolean response: {reply!r}")
 

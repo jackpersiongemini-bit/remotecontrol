@@ -8,6 +8,7 @@ from .scripts import frequency_sweep, change_frequency
 from .simulate import SimBench, SimGenerator, SimPowerMeter
 from .sma100b import SMA100B
 from .u2021xa import U2021XA
+from .visa import DeviceError, boolean
 from .worker import CommandCancelled
 
 
@@ -142,6 +143,14 @@ class RecordingResource:
 
 
 class DriverTests(unittest.TestCase):
+    def test_scpi_signed_boolean(self):
+        for reply in ("1", "+1", "ON", " +1\n"):
+            self.assertIs(boolean(reply), True)
+        for reply in ("0", "+0", "OFF"):
+            self.assertIs(boolean(reply), False)
+        with self.assertRaises(DeviceError):
+            boolean("+2")
+
     def test_sma_frequency_and_pulse(self):
         d = SMA100B("test")
         d.resource = RecordingResource({
@@ -157,7 +166,7 @@ class DriverTests(unittest.TestCase):
     def test_meter_fresh_read_and_setup(self):
         d = U2021XA("test")
         d.resource = RecordingResource({
-            "*OPC?": "1", "SYST:ERR?": '0,"No error"',
+            "*OPC?": "+1", "SYST:ERR?": '+0,"No error"',
             "SENS:FREQ?": "2e9", "READ1?": "-21.45",
         })
         self.assertEqual(d.prepare(), 2e9)
