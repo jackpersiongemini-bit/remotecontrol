@@ -1,1 +1,1 @@
-"""Minimal RF laboratory-control prototype."""
+"""Small asynchronous RF laboratory prototype (no hardware access on import)."""
